@@ -5,7 +5,8 @@ SHELL := /bin/bash
 
 COMPOSE     := docker compose -f deploy/docker-compose.yml
 VCPKG_ROOT  ?= $(HOME)/vcpkg
-PRESET      ?= dev
+# ci = optimized with asserts on (as in CI); PRESET=dev for a debug build.
+PRESET      ?= ci
 S3_ENDPOINT ?= http://localhost:4566
 S3_BUCKET   ?= streamcombiner
 export VCPKG_ROOT
