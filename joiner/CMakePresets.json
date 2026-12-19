@@ -20,7 +20,8 @@
       "name": "dev",
       "inherits": "base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SC_WITH_IO": "ON"
       }
     },
     {
@@ -59,7 +60,8 @@
       "name": "release",
       "inherits": "base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "SC_WITH_IO": "ON"
       }
     },
     {
@@ -67,7 +69,8 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g"
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g",
+        "SC_WITH_IO": "ON"
       },
       "displayName": "Optimized with asserts (CI and make test)"
     }

@@ -1,0 +1,206 @@
+// I/O layer pieces with no infrastructure: envelope decoding, failpoints,
+// config parsing, and the writer sequence of HANDOFF.md 5.3 against fakes.
+#include <string>
+
+#include "core/output_codec.h"
+#include "core/partition.h"
+#include "events.pb.h"
+#include "gtest/gtest.h"
+#include "io/ckpt_store.h"
+#include "io/config.h"
+#include "io/envelope.h"
+#include "io/failpoints.h"
+#include "io/writer.h"
+#include "io_fakes.h"
+#include "test_util.h"
+
+namespace streamcombiner::testing {
+namespace {
+
+TEST(EnvelopeTest, DecodesEachPayload) {
+  Envelope e;
+  e.set_event_time_ms(1234);
+  Impression* i = e.mutable_impression();
+  i->set_impression_id(Id(7).ToBytes());
+  i->set_campaign_id(3);
+  i->set_ad_id(30);
+  i->set_cpc_micros(250'000);
+  auto r =
+      io::DecodeEnvelope(e.SerializeAsString(), Topic::kImpressions, 42, 9999);
+  ASSERT_TRUE(r.ok()) << r.status();
+  EXPECT_EQ(r->kind, Kind::kImpression);
+  EXPECT_EQ(r->impression_id, Id(7));
+  EXPECT_EQ(r->offset, 42);
+  EXPECT_EQ(r->event_time_ms, 1234);
+  EXPECT_EQ(r->broker_time_ms, 9999);
+  EXPECT_EQ(r->cpc_micros, 250'000);
+
+  Envelope c;
+  c.set_event_time_ms(5);
+  c.mutable_click()->set_click_id(Id(1).ToBytes());
+  c.mutable_click()->set_impression_id(Id(7).ToBytes());
+  r = io::DecodeEnvelope(c.SerializeAsString(), Topic::kClicks, 0, 0);
+  ASSERT_TRUE(r.ok());
+  EXPECT_EQ(r->kind, Kind::kClick);
+  EXPECT_EQ(r->click_id, Id(1));
+
+  Envelope h;
+  h.mutable_heartbeat();
+  r = io::DecodeEnvelope(h.SerializeAsString(), Topic::kClicks, 0, 0);
+  ASSERT_TRUE(r.ok());
+  EXPECT_EQ(r->kind, Kind::kHeartbeat);
+}
+
+TEST(EnvelopeTest, RejectsMalformedRecords) {
+  EXPECT_FALSE(io::DecodeEnvelope("\xff\xff\xff", Topic::kClicks, 0, 0).ok());
+  Envelope none;
+  none.set_event_time_ms(1);
+  EXPECT_FALSE(
+      io::DecodeEnvelope(none.SerializeAsString(), Topic::kClicks, 0, 0).ok());
+  Envelope shortid;
+  shortid.mutable_impression()->set_impression_id("short");
+  EXPECT_FALSE(
+      io::DecodeEnvelope(shortid.SerializeAsString(), Topic::kImpressions, 0, 0)
+          .ok());
+}
+
+TEST(FailpointsTest, ParsesSpecAndRejectsUnknownNames) {
+  EXPECT_TRUE(io::ConfigureFailpoints("").ok());
+  EXPECT_TRUE(io::ConfigureFailpoints(
+                  "after_output_put:0.01, after_ckpt_data:0.02,mid_batch:0")
+                  .ok());
+  EXPECT_FALSE(io::ConfigureFailpoints("after_everything:0.5").ok());
+  EXPECT_FALSE(io::ConfigureFailpoints("mid_batch:1.5").ok());
+  EXPECT_FALSE(io::ConfigureFailpoints("mid_batch").ok());
+  ASSERT_TRUE(
+      io::ConfigureFailpoints("mid_batch:0,after_output_put:0,after_redis:0,"
+                              "after_ckpt_data:0,after_ckpt_pointer:0")
+          .ok());
+  FAILPOINT("after_output_put");  // probability 0: never fires
+}
+
+TEST(FailpointsDeathTest, FiringExitsWith137) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        (void)io::SetFailpoint("after_ckpt_pointer", 1.0);
+        FAILPOINT("after_ckpt_pointer");
+      },
+      ::testing::ExitedWithCode(137), "FAILPOINT fired: after_ckpt_pointer");
+}
+
+TEST(ConfigTest, ParsesOverridesAndRejectsTypos) {
+  auto c = io::ParseWorkerConfig(
+      R"({"run_id":"A","core":{"batch_max_records":100},"shard_threads":2})");
+  ASSERT_TRUE(c.ok()) << c.status();
+  EXPECT_EQ(c->core.run_id, "A");
+  EXPECT_EQ(c->core.batch_max_records, 100);
+  EXPECT_EQ(c->shard_threads, 2);
+  EXPECT_EQ(c->core.click_window_ms, 3'600'000);  // default kept
+  EXPECT_FALSE(io::ParseWorkerConfig(R"({"run_idd":"A"})").ok());
+  EXPECT_FALSE(io::ParseWorkerConfig(R"({"core":{"W":1}})").ok());
+  EXPECT_FALSE(io::ParseWorkerConfig(R"({"core":{"bin_width_ms":0}})").ok());
+  EXPECT_FALSE(io::ParseWorkerConfig("{").ok());
+}
+
+// A batch with one billable record and a checkpoint attached.
+Batch CheckpointedBatch(const Config& cfg) {
+  PartitionCore core(3, cfg);
+  core.Push(Imp(0, Id(1), 1'000));
+  core.Push(Clk(0, Id(9), Id(1), 2'000));
+  core.Push(Hb(Topic::kImpressions, 1, 900'000));
+  core.Push(Hb(Topic::kClicks, 1, 900'000));
+  std::vector<Batch> out;
+  core.Run(&out);
+  EXPECT_FALSE(out.empty());
+  for (Batch& b : out) {
+    if (b.has_file()) {
+      b.checkpoint = core.MakeSnapshot();  // any valid snapshot will do
+      return b;
+    }
+  }
+  return {};
+}
+
+Config WriterTestConfig() {
+  Config cfg = TestConfig();
+  cfg.run_id = "R";
+  cfg.batch_max_records = 3;
+  cfg.checkpoint_every_batches = 1000;
+  return cfg;
+}
+
+TEST(WriterTest, WritesFileThenCheckpointObjectsThenPointer) {
+  const Config cfg = WriterTestConfig();
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  ASSERT_TRUE(table.Claim(3).ok());
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  io::S3BatchSink sink(&s3, &ckpt, cfg);
+  const Batch b = CheckpointedBatch(cfg);
+  ASSERT_TRUE(b.has_file());
+  s3.fail_next = 2;  // transient errors are retried
+  EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);
+
+  const std::string key = OutputObjectKey("R", "v1", b);
+  EXPECT_EQ(s3.objects.at(key), EncodeBatchFile(b));
+  EXPECT_EQ(s3.meta.at(key).at("code-version"), cfg.code_version);
+  const std::string prefix =
+      io::CheckpointPrefix("R", 3, 1, b.checkpoint->batch_seq());
+  ASSERT_EQ(s3.log.size(), 3u);  // output, snapshot, manifest: in that order
+  EXPECT_EQ(s3.log[0], "put_if_absent " + key);
+  EXPECT_EQ(s3.log[1], "put " + prefix + "snapshot.pb");
+  EXPECT_EQ(s3.log[2], "put " + prefix + "manifest.pb");
+  ASSERT_EQ(table.commits.size(), 1u);
+  EXPECT_EQ(table.commits[0], prefix + "manifest.pb");
+
+  // The pointer leads back to exactly this snapshot.
+  auto loaded = ckpt.Load(*table.Claim(3));
+  ASSERT_TRUE(loaded.ok()) << loaded.status();
+  ASSERT_TRUE(loaded->has_value());
+  EXPECT_EQ((*loaded)->SerializeAsString(), b.checkpoint->SerializeAsString());
+}
+
+TEST(WriterTest, ReplayOfIdenticalBytesIsFineDifferentBytesAreDetected) {
+  const Config cfg = WriterTestConfig();
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  ASSERT_TRUE(table.Claim(3).ok());
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  io::S3BatchSink sink(&s3, &ckpt, cfg);
+  Batch b = CheckpointedBatch(cfg);
+  EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);
+  EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);  // replay after a crash
+  EXPECT_EQ(sink.nondeterminism_detected(), 0);
+  const std::string key = OutputObjectKey("R", "v1", b);
+  const std::string original = s3.objects.at(key);
+
+  b.records[0].cost_micros += 1;  // same key, different bytes
+  EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);
+  EXPECT_EQ(sink.nondeterminism_detected(), 1);
+  EXPECT_EQ(s3.objects.at(key), original);  // never overwritten
+}
+
+TEST(WriterTest, PointerConditionFailureIsFenced) {
+  const Config cfg = WriterTestConfig();
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  ASSERT_TRUE(table.Claim(3).ok());
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  io::S3BatchSink sink(&s3, &ckpt, cfg);
+  EXPECT_EQ(sink.Write(/*gen=*/2, CheckpointedBatch(cfg)),
+            io::WriteResult::kFenced);
+  EXPECT_TRUE(table.commits.empty());
+}
+
+TEST(CheckpointStoreTest, NoPointerMeansFreshStart) {
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  auto loaded = ckpt.Load(*table.Claim(0));
+  ASSERT_TRUE(loaded.ok());
+  EXPECT_FALSE(loaded->has_value());
+}
+
+}  // namespace
+}  // namespace streamcombiner::testing
