@@ -1,0 +1,20 @@
+# buf v2 config. Proto sources live in proto/ (HANDOFF.md section 2).
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+  except:
+    # HANDOFF.md fixes the package name (`streamcombiner`, no version suffix),
+    # the flat proto/ layout, and the Admin service/message names.
+    # See docs/DECISIONS.md (D-005).
+    - PACKAGE_VERSION_SUFFIX
+    - PACKAGE_DIRECTORY_MATCH
+    - SERVICE_SUFFIX
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+    - RPC_REQUEST_RESPONSE_UNIQUE
+breaking:
+  use:
+    - FILE

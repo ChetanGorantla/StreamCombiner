@@ -1,0 +1,42 @@
+// Per-worker admin service, polled by the dashboard. See HANDOFF.md section 5.7.
+syntax = "proto3";
+
+package streamcombiner;
+
+option go_package = "streamcombiner/gen/go/scpb;scpb";
+
+service Admin {
+  rpc GetStatus(StatusRequest) returns (WorkerStatus);
+  rpc SetFailpoint(FailpointRequest) returns (Empty);
+  rpc Drain(Empty) returns (Empty); // graceful: checkpoint at last boundary, revoke, exit
+}
+
+// The three messages below are named but not defined by HANDOFF.md.
+// See docs/DECISIONS.md (D-006).
+message Empty {}
+
+message StatusRequest {}
+
+message FailpointRequest {
+  string name = 1; // e.g. "after_output_put"
+  double probability = 2; // 0 disarms; 1 fires on the next hit
+}
+
+message PartitionStatus {
+  int32 partition = 1;
+  int64 generation = 2;
+  string state = 3;
+  int64 next_imp_offset = 4;
+  int64 next_click_offset = 5;
+  int64 imp_wm = 6;
+  int64 click_wm = 7;
+  int64 impressions_stored = 8;
+  int64 parked_clicks = 9;
+  int64 batch_seq = 10;
+}
+
+message WorkerStatus {
+  string worker_id = 1;
+  repeated PartitionStatus partitions = 2;
+  map<string, double> counters = 3;
+}

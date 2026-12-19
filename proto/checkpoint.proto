@@ -1,0 +1,65 @@
+// Shard checkpoint formats. A checkpoint is taken only at a batch boundary.
+// See HANDOFF.md section 4.8.
+syntax = "proto3";
+
+package streamcombiner;
+
+option go_package = "streamcombiner/gen/go/scpb;scpb";
+
+message ImpressionEntry {
+  bytes id = 1;
+  int64 event_time_ms = 2;
+  int64 campaign_id = 3;
+  int64 ad_id = 4;
+  int64 cpc_micros = 5;
+  bool billed = 6;
+}
+
+message ParkedEntry {
+  bytes impression_id = 1;
+  bytes click_id = 2;
+  int64 event_time_ms = 3;
+  int64 offset = 4;
+}
+
+message Snapshot {
+  int32 partition = 1;
+  int64 batch_seq = 2; // seq of the NEXT batch
+  int64 next_imp_offset = 3;
+  int64 next_click_offset = 4;
+  int64 max_imp_time = 5;
+  int64 max_click_time = 6;
+  int64 imp_frontier = 7;
+  int64 click_frontier = 8;
+  repeated ImpressionEntry impressions = 9;
+  repeated ParkedEntry parked = 10;
+  string code_version = 11;
+  string schema_version = 12;
+  int64 cover_start_imp_offset = 13;
+  int64 cover_start_click_offset = 14;
+}
+
+message Delta {
+  // Everything Snapshot has for scalars, plus changes since the previous checkpoint.
+  int32 partition = 1;
+  int64 batch_seq = 2;
+  int64 next_imp_offset = 3;
+  int64 next_click_offset = 4;
+  int64 max_imp_time = 5;
+  int64 max_click_time = 6;
+  int64 imp_frontier = 7; // bins older than frontier were evicted
+  int64 click_frontier = 8;
+  repeated ImpressionEntry inserted = 9;
+  repeated bytes newly_billed = 10; // impressions inserted earlier, billed since
+  repeated ParkedEntry parked_added = 11;
+  repeated bytes parked_removed_click_ids = 12; // joined or expired
+  string code_version = 13;
+  int64 cover_start_imp_offset = 14;
+  int64 cover_start_click_offset = 15;
+}
+
+message Manifest {
+  string snapshot_key = 1;
+  repeated string delta_keys = 2;
+  int64 batch_seq = 3;
+}

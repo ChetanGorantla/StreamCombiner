@@ -1,0 +1,31 @@
+// Kafka record payloads. Both the `impressions` and `clicks` topics carry
+// Envelope. See HANDOFF.md section 3.1.
+syntax = "proto3";
+
+package streamcombiner;
+
+option go_package = "streamcombiner/gen/go/scpb;scpb";
+
+message Impression {
+  bytes impression_id = 1; // 16 bytes
+  int64 campaign_id = 2;
+  int64 ad_id = 3;
+  int64 cpc_micros = 4; // price of a billable click on this impression
+}
+
+message Click {
+  bytes click_id = 1; // 16 bytes
+  bytes impression_id = 2; // 16 bytes, join key
+  int64 impression_time_ms = 3; // from click URL; used only for re-partition cutover routing
+}
+
+message Heartbeat {}
+
+message Envelope {
+  int64 event_time_ms = 1; // producer's event time
+  oneof payload {
+    Impression impression = 2;
+    Click click = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
