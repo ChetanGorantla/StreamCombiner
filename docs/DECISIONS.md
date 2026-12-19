@@ -410,3 +410,131 @@ two sentinels is processed. Reconciliation must not expect the click
 sentinel in any `in_heartbeats` count.
 
 **Exactly-once.** Unaffected (input shape only).
+
+## D-022 Phase 2 keeps the checkpoint pointer in DynamoDB with generation 1 (phase 2)
+
+**Decision.** Phase 2 ("no fencing yet: the generation is fixed at 1") still
+uses the real partition table for the checkpoint pointer. Claim is
+`SET generation = if_not_exists(generation, 1)`, so it always returns 1, and
+the pointer update keeps its `generation = :gen` condition. Phase 3 changes
+only the claim expression, to `+ 1`.
+
+**Alternatives.** (a) Find the latest checkpoint by listing S3: no single
+commit point, and the listing would be replaced in phase 3 anyway. (b) A
+pointer object in S3: overwriting it is not atomic with a condition.
+
+**Exactly-once.** Holds for one worker process at a time, which is the
+phase-2 gate. A crashed process (failpoint `_Exit` or `kill -9`) is dead
+before its replacement starts, so nothing stale can write. Two live
+workers would not be fenced until phase 3.
+
+## D-023 Writer details the spec leaves open (phase 2)
+
+- **Checkpoint objects use a plain PUT** (not `If-None-Match`). Invariant 5
+  covers output files. A replay after a crash between `after_ckpt_data` and
+  the pointer rewrites the same key with the same bytes (snapshots are
+  canonical, D-017). Nothing references those objects until the pointer
+  commits.
+- **Key batch_seq.** `…/b{batch_seq}/` uses the snapshot's `batch_seq`, the
+  sequence number of the next batch, which is also what the pointer row
+  stores.
+- **Errors.** 412 → HEAD and compare the ETag with the MD5 (HANDOFF.md 5.3).
+  Every other S3 or DynamoDB error, not only 5xx, is retried with backoff
+  forever. Skipping a write is never allowed, and a 4xx such as a missing
+  bucket is an operator problem that should show as backpressure and
+  logs, not as a crash loop. A failed pointer condition is FENCED.
+- **The writer handles a partition's batches strictly in order, one at a
+  time**, so a checkpoint pointer is never ahead of any output file.
+
+**Exactly-once.** These are the steps that keep it: output is conditional,
+checkpoints commit after their output, and a replay finds identical bytes.
+
+## D-024 Dataset mode cannot contain quarantined records (phase 2)
+
+**Decision.** The generator refuses `--future-ts-prob > 0` in dataset mode.
+
+**Why.** A quarantined record merges by broker time (HANDOFF.md 4.2). Dataset
+event times run about 24 h behind broker times, so a quarantined click's key
+is about 24 h ahead of every other record. The impressions stream would run
+out first, and the merge then waits forever (invariant 3): every record
+behind that click on its partition is never processed. In live mode, event
+and broker times agree, so the other stream catches up within seconds. The
+`future_ts` scenario (HANDOFF.md 10.3) is therefore a live-mode scenario.
+
+**Exactly-once.** Unaffected. This prevents a dataset that could never
+finish.
+
+## D-025 Undecodable Kafka records are skipped (phase 2)
+
+**Decision.** A record that is not a valid `Envelope`, has no payload, or
+carries an id that is not 16 bytes is skipped: logged (rate-limited) and
+counted, never passed to the core. The spec has no rule for this.
+
+**Exactly-once.** Holds: the same bytes fail the same way on every replay,
+so skipping is a deterministic function of the log. The offset gap is
+harmless: the core already tolerates gaps (only `next_offset` is
+checkpointed).
+
+## D-026 Phase-2 pipeline and test harness choices (phase 2)
+
+- **Shard loop.** `Run()` is capped at the writer's free slots for the
+  partition, so backpressure always stops the core at a natural boundary
+  (invariant 4). Records are pushed in chunks of up to 4096 per topic. The
+  `IoPipelineTest` suite proves the threaded pipeline produces exactly the
+  single-threaded core's output, including across a restart with
+  redelivery.
+- **`mid_batch` failpoint** is evaluated once per batch, when the shard loop
+  leaves a batch open. Evaluating it per record would make 1% mean a crash
+  every 100 records.
+- **`partition_for`** = Kafka's murmur2 with Java's `toPositive` (sign bit
+  masked) `% N`, which matches the Java client's default partitioner.
+  Verified against Kafka's own test vectors.
+- **Terminal heartbeat time.** The `last_time` in `last_time + W + 60 s`
+  includes heartbeat ticks as well as data, so heartbeats never go
+  backwards.
+- **replay_diff harness** (`tests/e2e/replay_diff.sh`). Workers run as native
+  processes against the compose stack. Completion is the writer's
+  `batch_done` log line for each partition's final batch: impressions end at
+  the high watermark, clicks one short (the clicks sentinel is never
+  processed, D-021). A partition also counts as done when a restart
+  restores it at exactly those offsets: a crash between that batch's
+  checkpoint commit and its log line leaves no log line, but a checkpoint
+  commits only after all of the partition's earlier output. The worker never
+  decides it is "done"; the harness stops it with SIGTERM, which drops the
+  open batch.
+- **Crash schedule.** Run B arms every failpoint at the spec's ~1% and adds
+  a `kill -9` every 5–15 s. The run must crash at least `MIN_CRASHES` times
+  (default 10) to count, because a lucky run that barely crashed tests
+  nothing. Each restart waits about one session timeout (10 s) for the group
+  to drop the dead member, so that dominates the run time.
+
+## D-027 New Go dependency: gopkg.in/yaml.v3 (phase 2)
+
+**Why.** HANDOFF.md 7.2 specifies `generator/campaigns.yaml`, and §1 lists no
+YAML parser. yaml.v3 is the standard choice. Strict decoding
+(`KnownFields`) rejects typos. `franz-go` (Kafka) is in §1. Its go.mod
+needs Go 1.26, so the module's `go` line moved from 1.25.0 to 1.26.0. CI
+reads the version from go.mod.
+
+## D-028 LocalStack gets a higher open-file limit (phase 2)
+
+**Finding.** LocalStack 4.9.2's in-memory S3 keeps each stored object over
+512 KiB in a temp file, which stays open until the object is deleted.
+Measured: PUTs of 500 000 B add no descriptors, PUTs of 600 000 B add one
+each, and deleting the objects releases them. Checkpoint snapshots are about
+840 KiB, since they hold the full join state, so a few full replay_diff runs
+reach the container's default limit of 1024. After that, every S3 PUT fails
+with `Too many open files`. The worker retries forever (D-023), so the run
+stalls instead of producing anything wrong.
+
+**Decision.** `deploy/docker-compose.yml` sets `nofile` to 65536 for
+LocalStack, which is room for tens of thousands of snapshots. `make down`
+wipes it all.
+
+**Alternatives.** (a) Restart LocalStack before each harness run: slower,
+and it wipes everyone's data. (b) Smaller snapshots: deltas are already
+specified (HANDOFF.md 6.4). The snapshot size is the real state, not a
+problem to avoid. (c) A newer LocalStack: `latest` requires an auth token
+(D-001).
+
+**Exactly-once.** Unaffected. This is test infrastructure only.
