@@ -1,0 +1,58 @@
+# StreamCombiner
+
+An exactly-once streaming joiner for ad impressions and clicks: a C++ core,
+Go tooling, Kafka, S3, DynamoDB and Redis.
+
+- [DESIGN.md](DESIGN.md): why (semantics, SLOs, design decisions)
+- [HANDOFF.md](HANDOFF.md): what and how (the authoritative build spec)
+- [docs/DECISIONS.md](docs/DECISIONS.md): deviations and open choices, with rationale
+- [docs/PROGRESS.md](docs/PROGRESS.md): build log per phase
+
+## Prerequisites (macOS)
+
+```sh
+brew install cmake ninja go bufbuild/buf/buf protobuf clang-format pkg-config \
+             colima docker docker-compose
+colima start --cpu 4 --memory 8 --disk 60
+git clone https://github.com/microsoft/vcpkg ~/vcpkg && ~/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+export VCPKG_ROOT=~/vcpkg          # the Makefile defaults to this path
+```
+
+For the `docker compose` plugin from Homebrew, `~/.docker/config.json` needs
+`{"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]}`.
+
+## Quick start
+
+```sh
+make up      # Kafka (KRaft), Redis 7, LocalStack (S3 + DynamoDB); creates topics, bucket, table
+make test    # core purity check, C++ tests, Go tests, S3 conditional-PUT smoke test
+make down    # stop and wipe local infra
+make help    # all targets
+```
+
+The first `make test` builds the C++ dependencies with vcpkg (a few minutes).
+Later builds use vcpkg's binary cache.
+
+| Service    | Host address     | In-network address |
+|------------|------------------|--------------------|
+| Kafka      | `localhost:9092` | `kafka:19092`      |
+| Redis      | `localhost:6379` | `redis:6379`       |
+| LocalStack | `localhost:4566` | `localstack:4566`  |
+
+## Layout
+
+```
+proto/        events, checkpoint, admin schemas (shared by C++ and Go; buf lint/breaking)
+joiner/       C++: core/ (pure join state machine), io/ (adapters), app/, tests/, bench/
+gen/go/scpb/  generated Go protobuf code (run `make proto` to regenerate)
+generator/    Go: traffic generator and ad server
+dashboard/    Go: live metrics, budgets, chaos controls
+reconcile/    Go: invariant checks (CLI and Lambda)
+tools/        Go: rebuild-spend, inspect-checkpoint, diff-runs
+deploy/       docker-compose and init scripts; terraform/ (phase 6)
+tests/        smoke/ (infra), e2e/ (scenarios)
+scripts/      check_core_purity.sh
+```
+
+`joiner/core/` must stay pure: no I/O, clocks, threads or randomness.
+`make purity` and CI enforce this.
