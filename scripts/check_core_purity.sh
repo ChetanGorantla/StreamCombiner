@@ -5,10 +5,12 @@
 # Usage: check_core_purity.sh [core_dir]     scan core_dir (default joiner/core)
 #        check_core_purity.sh --self-test     prove the check catches violations
 #
-# Matching is case-sensitive and covers comments too. The five patterns from
-# HANDOFF.md 0.2 are matched literally (so core code must not contain the
-# substrings `rand` or `time(`, e.g. no `operand`, no `key_time(`). The extra
-# patterns are stricter additions; see docs/DECISIONS.md (D-004).
+# Matching is case-sensitive and covers comments too. Four of the five patterns
+# from HANDOFF.md 0.2 are matched literally (so core code must not contain the
+# substring `rand`, e.g. no `operand`). The fifth, `time(`, is matched as a
+# standalone call (time(, std::time(, ::time( and the other C time functions),
+# because the checkpoint proto's own field names generate setters such as
+# set_max_imp_time(...). See docs/DECISIONS.md D-004 and D-014.
 set -euo pipefail
 
 # Literal substrings (grep -F).
@@ -16,7 +18,6 @@ FIXED_PATTERNS=(
   # HANDOFF.md 0.2, verbatim:
   'chrono::system_clock'
   'steady_clock'
-  'time('
   'rand'
   'random_device'
   # Additions:
@@ -31,6 +32,10 @@ FIXED_PATTERNS=(
   'absl::Now'
   'absl::SleepFor'
 )
+
+# HANDOFF.md 0.2's `time(`, as a call to a C time function: not preceded by an
+# identifier character, so `set_max_imp_time(` does not match (D-014).
+TIME_CALL_PATTERN='(^|[^A-Za-z0-9_])(time|mktime|ctime|gmtime|localtime|difftime|timegm|timelocal|clock|clock_gettime|gettimeofday)(_r|_s)?[[:space:]]*\('
 
 # Banned includes (grep -E): clocks, threads, sync, randomness, I/O.
 INCLUDE_PATTERN='#[[:space:]]*include[[:space:]]*[<"](chrono|ctime|time\.h|sys/.*|thread|future|mutex|shared_mutex|condition_variable|atomic|semaphore|stop_token|random|iostream|fstream|cstdio|stdio\.h|filesystem|unistd\.h|absl/random/.*|absl/synchronization/.*|absl/time/clock\.h|spdlog/.*|librdkafka/.*|aws/.*|sw/redis\+\+/.*|grpcpp/.*|prometheus/.*)[>"]'
@@ -57,6 +62,10 @@ scan() {
       failed=1
     fi
   done
+  if grep -nE -- "$TIME_CALL_PATTERN" "${files[@]}" /dev/null; then
+    echo "core purity: forbidden time function call" >&2
+    failed=1
+  fi
   if grep -nE -- "$INCLUDE_PATTERN" "${files[@]}" /dev/null; then
     echo "core purity: forbidden #include" >&2
     failed=1
@@ -74,7 +83,8 @@ self_test() {
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
 
-  printf 'int Add(int a, int b) { return a + b; }\n' > "$tmp/clean.cc"
+  # Clean code, including protobuf setters whose names end in _time(.
+  printf 'int Add(int a, int b) { return a + b; }\nvoid F(Snapshot& s) { s.set_max_imp_time(1); s.set_event_time_ms(2); }\n' > "$tmp/clean.cc"
   if ! scan "$tmp" > /dev/null; then
     echo "self-test: clean file was rejected" >&2
     return 1
@@ -85,6 +95,11 @@ self_test() {
     'auto t = std::chrono::system_clock::now();'
     'auto t = std::chrono::steady_clock::now();'
     'long t = time(nullptr);'
+    'auto t = std::time(nullptr);'
+    'long t = ::time (0);'
+    'std::tm* p = localtime_r(&t, &tm);'
+    'auto s = mktime(&tm);'
+    'clock_gettime(CLOCK_MONOTONIC, &ts);'
     'int r = rand();'
     'std::random_device rd;'
     '#include <thread>'
