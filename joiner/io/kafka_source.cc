@@ -5,6 +5,8 @@
 #include <string_view>
 
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "core/partition.h"
 #include "io/envelope.h"
 #include "io/retry.h"
@@ -35,13 +37,15 @@ void SetOrDie(RdKafka::Conf* conf, const std::string& k, const std::string& v) {
 
 KafkaSource::KafkaSource(const WorkerConfig& cfg, Router* router,
                          WriterPool* writer, PartitionTable* table,
-                         CheckpointStore* checkpoints, SpendApplier* spend)
+                         CheckpointStore* checkpoints, SpendApplier* spend,
+                         Metrics* metrics)
     : cfg_(cfg),
       router_(router),
       writer_(writer),
       table_(table),
       checkpoints_(checkpoints),
-      spend_(spend) {}
+      spend_(spend),
+      metrics_(metrics) {}
 
 KafkaSource::~KafkaSource() = default;
 
@@ -134,9 +138,12 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
     const int64_t next_imp = core->shard().next_offset(Topic::kImpressions);
     const int64_t next_clk = core->shard().next_offset(Topic::kClicks);
     writer_->AddPartition(p, claim->generation);
-    router_->AddPartition(p, std::move(*core));
+    router_->AddPartition(p, claim->generation, std::move(*core));
     owned_[p] = claim->generation;
-    failed_.erase(p);
+    {
+      absl::MutexLock l(failed_mu_);
+      failed_.erase(p);
+    }
     assign.push_back(
         RdKafka::TopicPartition::create(kImpressionsTopic, p, next_imp));
     assign.push_back(
@@ -163,6 +170,12 @@ void KafkaSource::RevokeAll(RdKafka::KafkaConsumer* c) {
   }
   owned_.clear();
   paused_.clear();
+  {
+    // A failed partition assigned here again is claimed again (and fails
+    // again); one assigned elsewhere is no longer ours to report.
+    absl::MutexLock l(failed_mu_);
+    failed_.clear();
+  }
   c->unassign();
 }
 
@@ -174,7 +187,10 @@ void KafkaSource::FailPartition(int32_t p, const std::string& reason) {
     writer_->DrainAndRemove(p);
     if (spend_ != nullptr) spend_->DropPartition(p);
   }
-  failed_.insert(p);
+  {
+    absl::MutexLock l(failed_mu_);
+    failed_.insert(p);
+  }
   for (Topic t : {Topic::kImpressions, Topic::kClicks}) SetPaused(p, t, true);
 }
 
@@ -200,8 +216,9 @@ void KafkaSource::SetPaused(int32_t p, Topic t, bool paused) {
 
 void KafkaSource::ResumeDrained() {
   std::vector<std::pair<int32_t, int>> ready;
+  absl::MutexLock l(failed_mu_);
   for (const auto& [p, ti] : paused_) {
-    if (failed_.contains(p)) continue;
+    if (failed_.contains(p) || router_->Drained(p)) continue;
     const Topic t = static_cast<Topic>(ti);
     if (router_->QueueSize(p, t) <= cfg_.input_queue_low_water) {
       ready.emplace_back(p, ti);
@@ -210,7 +227,13 @@ void KafkaSource::ResumeDrained() {
   for (const auto& [p, ti] : ready) SetPaused(p, static_cast<Topic>(ti), false);
 }
 
+std::vector<int32_t> KafkaSource::FailedPartitions() {
+  absl::MutexLock l(failed_mu_);
+  return {failed_.begin(), failed_.end()};
+}
+
 void KafkaSource::Fenced(int32_t p) {
+  if (metrics_ != nullptr) metrics_->AddFenced();
   spdlog::error("FENCED p{}: another generation owns it; stopping the worker",
                 p);
   fenced_.store(true);
@@ -277,13 +300,55 @@ void KafkaSource::HandleMessage(RdKafka::Message* m) {
 }
 
 void KafkaSource::Run(const std::atomic<bool>& stop) {
+  bool draining = false;
+  absl::Time drain_deadline;
   while (!stop.load() && !fenced_.load()) {
+    if (drain_requested_.load() && !draining) {
+      draining = true;
+      drain_deadline = absl::Now() + absl::Milliseconds(cfg_.drain_timeout_ms);
+      spdlog::info("drain: running {} partitions to their next boundary",
+                   owned_.size());
+      router_->StartDrain();
+    }
+    if (draining) {
+      bool all = true;
+      for (const auto& [p, gen] : owned_) {
+        if (router_->Drained(p)) {
+          SetPaused(p, Topic::kImpressions, true);
+          SetPaused(p, Topic::kClicks, true);
+        } else {
+          all = false;
+        }
+      }
+      if (all) {
+        spdlog::info("drain: every partition is at a checkpointed boundary");
+        drained_.store(true);
+        break;
+      }
+      if (absl::Now() >= drain_deadline) {
+        for (const auto& [p, gen] : owned_) {
+          if (!router_->Drained(p)) {
+            spdlog::warn(
+                "drain: p{} reached no boundary in time; it resumes from "
+                "its previous checkpoint",
+                p);
+          }
+        }
+        drained_.store(true);
+        break;
+      }
+    }
     std::unique_ptr<RdKafka::Message> m(consumer_->consume(100));
     HandleMessage(m.get());
     ResumeDrained();
+    if (spend_ != nullptr && metrics_ != nullptr) {
+      metrics_->SetSpendGapTotal(spend_->gap_total());
+    }
   }
   spdlog::info("shutting down{}: closing the consumer",
-               fenced_.load() ? " (fenced)" : "");
+               fenced_.load()    ? " (fenced)"
+               : drained_.load() ? " (drained)"
+                                 : "");
   consumer_->close();  // revokes through rebalance_cb
 }
 

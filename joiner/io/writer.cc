@@ -3,6 +3,8 @@
 #include <utility>
 
 #include "absl/strings/ascii.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "aws/core/utils/HashingUtils.h"
 #include "core/output_codec.h"
 #include "io/failpoints.h"
@@ -18,15 +20,18 @@ std::string Md5Hex(std::string_view bytes) {
 }
 
 S3BatchSink::S3BatchSink(ObjectStore* objects, CheckpointStore* checkpoints,
-                         SpendApplier* spend, const Config& core)
+                         SpendApplier* spend, const Config& core,
+                         Metrics* metrics)
     : objects_(objects),
       checkpoints_(checkpoints),
       spend_(spend),
+      metrics_(metrics),
       run_id_(core.run_id),
       output_version_(core.output_version),
       code_version_(core.code_version) {}
 
 WriteResult S3BatchSink::Write(int64_t gen, const Batch& b) {
+  const absl::Time start = absl::Now();  // metrics only
   if (b.has_file()) {
     const std::string key = OutputObjectKey(run_id_, output_version_, b);
     const std::string bytes = EncodeBatchFile(b);
@@ -49,9 +54,20 @@ WriteResult S3BatchSink::Write(int64_t gen, const Batch& b) {
       const std::string want = Md5Hex(bytes);
       if (!etag.ok() || *etag != want) {
         nondeterminism_.fetch_add(1);
+        if (metrics_ != nullptr) metrics_->AddNondeterminism();
         spdlog::critical(
             "nondeterminism_detected key={} existing_etag={} replay_md5={}",
             key, etag.ok() ? *etag : etag.status().ToString(), want);
+      }
+    }
+    if (*put == PutOutcome::kCreated && metrics_ != nullptr) {
+      const double now_ms =
+          static_cast<double>(absl::ToUnixMillis(absl::Now()));
+      for (const OutRecord& r : b.records) {
+        if (r.status == Status::kBillable) {
+          metrics_->ObserveE2eLatencyMs(now_ms -
+                                        static_cast<double>(r.click_time_ms));
+        }
       }
     }
     FAILPOINT("after_output_put");
@@ -91,6 +107,10 @@ WriteResult S3BatchSink::Write(int64_t gen, const Batch& b) {
       std::_Exit(1);
     }
     FAILPOINT("after_ckpt_pointer");
+  }
+  if (metrics_ != nullptr) {
+    metrics_->ObserveBatchWriteMs(
+        absl::ToDoubleMilliseconds(absl::Now() - start));
   }
   spdlog::info("batch_done p={} seq={} end_imp={} end_click={} file={} ckpt={}",
                b.partition, b.batch_seq, b.end_offsets[0], b.end_offsets[1],

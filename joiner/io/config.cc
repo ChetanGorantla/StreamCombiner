@@ -35,15 +35,29 @@ absl::StatusOr<WorkerConfig> ParseWorkerConfig(std::string_view text) {
   WorkerConfig c;
   try {
     const Json j = Json::parse(text);
-    if (absl::Status s =
-            CheckKeys(j,
-                      {"run_id", "output_version", "code_version", "brokers",
-                       "aws_region", "s3_endpoint", "dynamodb_endpoint",
-                       "bucket", "table", "shard_threads", "writer_threads",
-                       "input_queue_high_water", "input_queue_low_water",
-                       "writer_queue_capacity", "redis_addr",
-                       "redis_pending_cap", "core"},
-                      "");
+    if (absl::Status s = CheckKeys(j,
+                                   {"run_id",
+                                    "output_version",
+                                    "code_version",
+                                    "brokers",
+                                    "aws_region",
+                                    "s3_endpoint",
+                                    "dynamodb_endpoint",
+                                    "bucket",
+                                    "table",
+                                    "shard_threads",
+                                    "writer_threads",
+                                    "input_queue_high_water",
+                                    "input_queue_low_water",
+                                    "writer_queue_capacity",
+                                    "redis_addr",
+                                    "redis_pending_cap",
+                                    "admin_addr",
+                                    "metrics_addr",
+                                    "worker_id",
+                                    "drain_timeout_ms",
+                                    "core"},
+                                   "");
         !s.ok()) {
       return s;
     }
@@ -63,6 +77,10 @@ absl::StatusOr<WorkerConfig> ParseWorkerConfig(std::string_view text) {
     Get(j, "writer_queue_capacity", &c.writer_queue_capacity);
     Get(j, "redis_addr", &c.redis_addr);
     Get(j, "redis_pending_cap", &c.redis_pending_cap);
+    Get(j, "admin_addr", &c.admin_addr);
+    Get(j, "metrics_addr", &c.metrics_addr);
+    Get(j, "worker_id", &c.worker_id);
+    Get(j, "drain_timeout_ms", &c.drain_timeout_ms);
     if (j.contains("core")) {
       const Json& k = j.at("core");
       if (absl::Status s = CheckKeys(
@@ -96,6 +114,7 @@ absl::StatusOr<WorkerConfig> ParseWorkerConfig(std::string_view text) {
   if (absl::Status s = ValidateConfig(c.core); !s.ok()) return s;
   if (c.core.run_id.empty() || c.shard_threads <= 0 || c.writer_threads <= 0 ||
       c.writer_queue_capacity == 0 || c.redis_pending_cap == 0 ||
+      c.drain_timeout_ms <= 0 ||
       c.input_queue_low_water >= c.input_queue_high_water) {
     return absl::InvalidArgumentError("invalid worker config");
   }

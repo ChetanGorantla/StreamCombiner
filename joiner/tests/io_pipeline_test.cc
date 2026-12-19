@@ -13,6 +13,7 @@
 #include "absl/synchronization/mutex.h"
 #include "core/partition.h"
 #include "gtest/gtest.h"
+#include "io/metrics.h"
 #include "io/router.h"
 #include "io/writer.h"
 #include "sim_streams.h"
@@ -166,7 +167,7 @@ TEST(IoPipelineTest, ThreadedPipelineMatchesSingleThreadedCore) {
   Pipeline pipe(cfg);
   for (int32_t p = 0; p < 4; ++p) {
     pipe.writer.AddPartition(p, 1);
-    pipe.router->AddPartition(p, PartitionCore(p, cfg));
+    pipe.router->AddPartition(p, 1, PartitionCore(p, cfg));
   }
   Feed(pipe.router, streams, start, 1.0, 7);
   for (int32_t p = 0; p < 4; ++p) {
@@ -188,7 +189,7 @@ TEST(IoPipelineTest, RestartFromCheckpointReplaysIdentically) {
   Pipeline pipe(cfg);
   for (auto& [p, s] : streams) {
     pipe.writer.AddPartition(p, 1);
-    pipe.router->AddPartition(p, PartitionCore(p, cfg));
+    pipe.router->AddPartition(p, 1, PartitionCore(p, cfg));
   }
   std::map<int32_t, std::array<size_t, 2>> pos = {{0, {0, 0}}, {1, {0, 0}}};
   Feed(pipe.router, streams, pos, 0.6, 11);
@@ -201,7 +202,7 @@ TEST(IoPipelineTest, RestartFromCheckpointReplaysIdentically) {
   auto restored = PartitionCore::FromSnapshot(0, cfg, snap);
   ASSERT_TRUE(restored.ok()) << restored.status();
   pipe.writer.AddPartition(0, 1);
-  pipe.router->AddPartition(0, std::move(*restored));
+  pipe.router->AddPartition(0, 1, std::move(*restored));
   // Redeliver from a little before the checkpoint: already-processed offsets
   // are ignored by the core.
   pos[0] = {
@@ -219,6 +220,63 @@ TEST(IoPipelineTest, RestartFromCheckpointReplaysIdentically) {
     EXPECT_EQ(pipe.sink.All(p), RenderBatches(ref, cfg)) << "partition " << p;
   }
   EXPECT_EQ(pipe.sink.mismatches(), 0);
+}
+
+// Graceful drain: each partition runs to its next natural cut, which
+// carries a checkpoint, and stops. Restoring from that checkpoint and
+// continuing gives exactly the uninterrupted output: no batch was cut early
+// and none spans the drain.
+TEST(IoPipelineTest, DrainStopsAtTheNextBoundaryAndResumesIdentically) {
+  const Config cfg = PipelineConfig();
+  std::map<int32_t, SimStreams> streams = {{0, Streams(71, cfg)},
+                                           {1, Streams(72, cfg)}};
+  io::Metrics metrics("");
+  RecordingSink sink(cfg);
+  io::Router* router = nullptr;
+  io::WriterPool writer(
+      2, 2, &sink, [&](int32_t p) { router->Wake(p); }, [](int32_t) {});
+  io::Router router_storage(2, &writer, &metrics);
+  router = &router_storage;
+  for (auto& [p, s] : streams) {
+    writer.AddPartition(p, 1);
+    router->AddPartition(p, 1, PartitionCore(p, cfg));
+  }
+  std::map<int32_t, std::array<size_t, 2>> pos = {{0, {0, 0}}, {1, {0, 0}}};
+  Feed(router, streams, pos, 0.5, 21);
+  ASSERT_TRUE(WaitFor([&] { return sink.Count(0) > 2 && sink.Count(1) > 2; }));
+  router->StartDrain();
+  for (const io::PartitionInfo& i : router->Statuses()) {
+    EXPECT_NE(i.state, "RUNNING");
+  }
+  // The poll thread keeps feeding until every partition reaches a cut.
+  pos[0] = {static_cast<size_t>(streams[0].impressions.size() * 0.5),
+            static_cast<size_t>(streams[0].clicks.size() * 0.5)};
+  pos[1] = {static_cast<size_t>(streams[1].impressions.size() * 0.5),
+            static_cast<size_t>(streams[1].clicks.size() * 0.5)};
+  Feed(router, streams, pos, 1.0, 22);
+  ASSERT_TRUE(WaitFor([&] { return router->AllDrained(); }));
+  for (auto& [p, s] : streams) {
+    router->RemovePartition(p);
+    writer.DrainAndRemove(p);
+    const std::optional<Snapshot> snap = sink.LastCheckpoint(p);
+    ASSERT_TRUE(snap.has_value());
+    // The drain checkpoint is at the end of the last written batch.
+    EXPECT_EQ(static_cast<size_t>(snap->batch_seq()), sink.Count(p));
+
+    auto core = PartitionCore::FromSnapshot(p, cfg, *snap);
+    ASSERT_TRUE(core.ok()) << core.status();
+    for (const InRecord& r : s.impressions) core->Push(r);
+    for (const InRecord& r : s.clicks) core->Push(r);
+    std::vector<Batch> rest;
+    core->Run(&rest);
+    EXPECT_EQ(sink.All(p) + RenderBatches(rest, cfg),
+              RenderBatches(Reference(p, s, cfg), cfg))
+        << "partition " << p;
+  }
+  EXPECT_EQ(sink.mismatches(), 0);
+  const auto counters = metrics.Counters();
+  EXPECT_GT(counters.at("input_impression"), 0);
+  EXPECT_GT(counters.at("output_BILLABLE"), 0);
 }
 
 }  // namespace

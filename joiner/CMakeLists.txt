@@ -78,14 +78,30 @@ if(SC_WITH_IO)
   find_package(spdlog CONFIG REQUIRED)
   find_package(nlohmann_json CONFIG REQUIRED)
   find_package(redis++ CONFIG REQUIRED)
+  find_package(gRPC CONFIG REQUIRED)
+  find_package(prometheus-cpp CONFIG REQUIRED)
+
+  # gRPC stubs for the Admin service (the messages are in sc_proto).
+  add_library(sc_admin_grpc STATIC ${SC_PROTO_DIR}/admin.proto)
+  protobuf_generate(
+    TARGET sc_admin_grpc
+    LANGUAGE grpc
+    GENERATE_EXTENSIONS .grpc.pb.h .grpc.pb.cc
+    PLUGIN "protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin>"
+    IMPORT_DIRS ${SC_PROTO_DIR}
+    PROTOC_OUT_DIR ${SC_PROTO_OUT}
+  )
+  target_link_libraries(sc_admin_grpc PUBLIC sc_proto gRPC::grpc++)
 
   add_library(sc_io STATIC
+    io/admin_server.cc
     io/ckpt_store.cc
     io/config.cc
     io/envelope.cc
     io/failpoints.cc
     io/fencing.cc
     io/kafka_source.cc
+    io/metrics.cc
     io/redis_spend.cc
     io/router.cc
     io/s3_store.cc
@@ -101,6 +117,8 @@ if(SC_WITH_IO)
       aws-cpp-sdk-dynamodb
       spdlog::spdlog
       redis++::redis++_static
+      sc_admin_grpc
+      prometheus-cpp::pull
       absl::synchronization
     PRIVATE
       nlohmann_json::nlohmann_json
