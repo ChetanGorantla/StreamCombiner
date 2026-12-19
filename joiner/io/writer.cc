@@ -18,9 +18,10 @@ std::string Md5Hex(std::string_view bytes) {
 }
 
 S3BatchSink::S3BatchSink(ObjectStore* objects, CheckpointStore* checkpoints,
-                         const Config& core)
+                         SpendApplier* spend, const Config& core)
     : objects_(objects),
       checkpoints_(checkpoints),
+      spend_(spend),
       run_id_(core.run_id),
       output_version_(core.output_version),
       code_version_(core.code_version) {}
@@ -56,7 +57,14 @@ WriteResult S3BatchSink::Write(int64_t gen, const Batch& b) {
     FAILPOINT("after_output_put");
   }
   if (!b.spend.empty()) {
-    FAILPOINT("after_redis");  // Redis spend is applied here from phase 3
+    if (spend_ != nullptr &&
+        spend_->Submit({b.partition, gen, b.batch_seq, b.spend}) ==
+            SpendApplier::Result::kFenced) {
+      spdlog::error("FENCED p{} gen={} by redis at batch_seq={}", b.partition,
+                    gen, b.batch_seq);
+      return WriteResult::kFenced;
+    }
+    FAILPOINT("after_redis");
   }
   if (b.checkpoint) {
     const absl::StatusOr<std::string> manifest = RetryTransient(

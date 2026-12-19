@@ -14,12 +14,17 @@
 #include "io/failpoints.h"
 #include "io/fencing.h"
 #include "io/kafka_source.h"
+#include "io/redis_spend.h"
 #include "io/router.h"
 #include "io/s3_store.h"
 #include "io/writer.h"
 #include "spdlog/spdlog.h"
 
 namespace {
+
+// Exit status of a worker that found another generation owning one of its
+// partitions (HANDOFF.md 6.4).
+constexpr int kExitFenced = 5;
 
 std::atomic<bool> g_stop{false};
 
@@ -32,24 +37,30 @@ int RunWorker(const streamcombiner::io::WorkerConfig& cfg) {
       cfg.core.run_id, cfg.table, cfg.aws_region, cfg.dynamodb_endpoint);
   io::CheckpointStore checkpoints(objects.get(), table.get(), cfg.core.run_id,
                                   cfg.core.code_version);
-  io::S3BatchSink sink(objects.get(), &checkpoints, cfg.core);
+  auto redis = io::MakeRedisSpendStore(cfg.redis_addr, cfg.core.run_id);
 
   // Construction order matters for the callbacks: the source is created
   // last and destroyed first.
-  io::KafkaSource* source_ptr = nullptr;
+  std::atomic<io::KafkaSource*> source_ptr{nullptr};
   io::Router* router_ptr = nullptr;
+  io::SpendApplier spend(redis.get(), cfg.redis_pending_cap,
+                         [&source_ptr](int32_t p) {
+                           if (auto* s = source_ptr.load()) s->Fenced(p);
+                         });
+  io::S3BatchSink sink(objects.get(), &checkpoints, &spend, cfg.core);
   io::WriterPool writer(
       cfg.writer_threads, cfg.writer_queue_capacity, &sink,
       [&router_ptr](int32_t p) {
         if (router_ptr) router_ptr->Wake(p);
       },
       [&source_ptr](int32_t p) {
-        if (source_ptr) source_ptr->RequestStop(p, "fenced");
+        if (auto* s = source_ptr.load()) s->Fenced(p);
       });
   io::Router router(cfg.shard_threads, &writer);
   router_ptr = &router;
-  io::KafkaSource source(cfg, &router, &writer, table.get(), &checkpoints);
-  source_ptr = &source;
+  io::KafkaSource source(cfg, &router, &writer, table.get(), &checkpoints,
+                         &spend);
+  source_ptr.store(&source);
   if (absl::Status s = source.Start(); !s.ok()) {
     spdlog::critical("{}", s.ToString());
     return 1;
@@ -57,9 +68,14 @@ int RunWorker(const streamcombiner::io::WorkerConfig& cfg) {
   spdlog::info("worker started run_id={} code_version={}", cfg.core.run_id,
                cfg.core.code_version);
   source.Run(g_stop);
-  spdlog::info("worker stopped; nondeterminism_detected={}",
-               sink.nondeterminism_detected());
-  return 0;
+  // Run() revoked and drained every partition, so no fence can be reported
+  // after this; clearing the pointer guards the destruction order anyway.
+  source_ptr.store(nullptr);
+  spdlog::info(
+      "worker stopped; fenced={} nondeterminism_detected={} "
+      "redis_spend_gap={}",
+      source.fenced(), sink.nondeterminism_detected(), spend.gap_total());
+  return source.fenced() ? kExitFenced : 0;
 }
 
 }  // namespace

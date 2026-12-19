@@ -25,9 +25,13 @@ class PartitionTable {
  public:
   virtual ~PartitionTable() = default;
 
-  // Phase 2: the generation is fixed at 1 (no fencing yet; HANDOFF.md 11,
-  // docs/DECISIONS.md D-022). Phase 3 makes this the incrementing claim.
+  // SET generation = if_not_exists(generation, 0) + 1, returning the row.
+  // A lost response retried just skips a generation (HANDOFF.md 5.4).
   virtual absl::StatusOr<PartitionClaim> Claim(int32_t partition) = 0;
+
+  // The partition's current generation (strongly consistent read); 0 if the
+  // row does not exist.
+  virtual absl::StatusOr<int64_t> CurrentGeneration(int32_t partition) = 0;
 
   // The commit point of a checkpoint: conditional on generation == gen.
   virtual absl::Status CommitPointer(int32_t partition, int64_t gen,

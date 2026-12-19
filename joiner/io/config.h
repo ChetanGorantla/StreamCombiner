@@ -28,6 +28,10 @@ struct WorkerConfig {
   size_t input_queue_high_water = 50'000;
   size_t input_queue_low_water = 25'000;
   size_t writer_queue_capacity = 8;  // completed batches per partition
+  std::string redis_addr = "localhost:6379";
+  // Spend updates queued per partition while Redis is unavailable; beyond
+  // this the oldest are dropped and counted as redis_spend_gap (5.3).
+  size_t redis_pending_cap = 10'000;
 };
 
 absl::StatusOr<WorkerConfig> ParseWorkerConfig(std::string_view json);

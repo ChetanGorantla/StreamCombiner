@@ -3,18 +3,18 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
-#include "absl/synchronization/mutex.h"
 #include "io/ckpt_store.h"
 #include "io/config.h"
 #include "io/fencing.h"
+#include "io/redis_spend.h"
 #include "io/router.h"
 #include "io/writer.h"
 #include "librdkafka/rdkafkacpp.h"
@@ -30,26 +30,27 @@ inline constexpr char kClicksTopic[] = "clicks";
 // Every consumer call happens on the thread that runs Run().
 class KafkaSource : public RdKafka::RebalanceCb {
  public:
+  // spend may be null (no Redis).
   KafkaSource(const WorkerConfig& cfg, Router* router, WriterPool* writer,
-              PartitionTable* table, CheckpointStore* checkpoints);
+              PartitionTable* table, CheckpointStore* checkpoints,
+              SpendApplier* spend);
   ~KafkaSource() override;
 
   absl::Status Start();
-  // Polls until `stop` is set, then closes the consumer (which revokes and
-  // drops every partition; open batches are discarded, never cut).
+  // Polls until `stop` is set or the worker is fenced, then closes the
+  // consumer (which revokes and drops every partition; open batches are
+  // discarded, never cut).
   void Run(const std::atomic<bool>& stop);
 
-  // Thread-safe: stop consuming p (e.g. fenced). Handled on the poll thread.
-  void RequestStop(int32_t p, std::string reason);
+  // Thread-safe. Another generation owns p: the worker stops every partition
+  // it believes it owns and exits (HANDOFF.md 6.4).
+  void Fenced(int32_t p);
+  bool fenced() const { return fenced_.load(); }
 
   void rebalance_cb(RdKafka::KafkaConsumer* consumer, RdKafka::ErrorCode err,
                     std::vector<RdKafka::TopicPartition*>& parts) override;
 
  private:
-  struct Owned {
-    int64_t gen = 0;
-  };
-
   void Assign(RdKafka::KafkaConsumer* c,
               const std::vector<RdKafka::TopicPartition*>& parts);
   void RevokeAll(RdKafka::KafkaConsumer* c);
@@ -57,24 +58,23 @@ class KafkaSource : public RdKafka::RebalanceCb {
   void FailPartition(int32_t p, const std::string& reason);
   void SetPaused(int32_t p, Topic t, bool paused);
   void ResumeDrained();
-  void HandleStopRequests();
+  void CheckLostAssignment();
 
   WorkerConfig cfg_;
   Router* router_;
   WriterPool* writer_;
   PartitionTable* table_;
   CheckpointStore* checkpoints_;
+  SpendApplier* spend_;
   std::unique_ptr<RdKafka::KafkaConsumer> consumer_;
 
-  std::set<int32_t> owned_;                   // poll thread only
+  std::map<int32_t, int64_t> owned_;          // p -> generation; poll thread
   std::set<std::pair<int32_t, int>> paused_;  // (partition, topic index)
   std::set<int32_t> failed_;
   bool warned_timestamp_type_ = false;
   int64_t decode_errors_ = 0;
 
-  absl::Mutex stop_mu_;
-  std::vector<std::pair<int32_t, std::string>> stop_requests_
-      ABSL_GUARDED_BY(stop_mu_);
+  std::atomic<bool> fenced_{false};
 };
 
 }  // namespace streamcombiner::io

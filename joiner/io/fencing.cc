@@ -6,6 +6,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "aws/dynamodb/DynamoDBClient.h"
+#include "aws/dynamodb/model/GetItemRequest.h"
 #include "aws/dynamodb/model/UpdateItemRequest.h"
 
 namespace streamcombiner::io {
@@ -47,13 +48,13 @@ class DynamoPartitionTable : public PartitionTable {
   }
 
   absl::StatusOr<PartitionClaim> Claim(int32_t partition) override {
-    // Phase 2: no fencing yet, so every claim gets generation 1
-    // (HANDOFF.md 11). Phase 3 replaces if_not_exists(...) with "+ 1".
     Aws::DynamoDB::Model::UpdateItemRequest req;
     req.SetTableName(table_);
     req.AddKey("pk", AttributeValue(Pk(partition)));
-    req.SetUpdateExpression("SET generation = if_not_exists(generation, :g)");
-    req.AddExpressionAttributeValues(":g", AttributeValue().SetN("1"));
+    req.SetUpdateExpression(
+        "SET generation = if_not_exists(generation, :zero) + :one");
+    req.AddExpressionAttributeValues(":zero", AttributeValue().SetN("0"));
+    req.AddExpressionAttributeValues(":one", AttributeValue().SetN("1"));
     req.SetReturnValues(Aws::DynamoDB::Model::ReturnValue::ALL_NEW);
     auto out = client_->UpdateItem(req);
     if (!out.IsSuccess()) return ToStatus(out.GetError(), "claim");
@@ -65,6 +66,17 @@ class DynamoPartitionTable : public PartitionTable {
       c.manifest_key = std::string(it->second.GetS());
     }
     return c;
+  }
+
+  absl::StatusOr<int64_t> CurrentGeneration(int32_t partition) override {
+    Aws::DynamoDB::Model::GetItemRequest req;
+    req.SetTableName(table_);
+    req.AddKey("pk", AttributeValue(Pk(partition)));
+    req.SetConsistentRead(true);
+    req.SetProjectionExpression("generation");
+    auto out = client_->GetItem(req);
+    if (!out.IsSuccess()) return ToStatus(out.GetError(), "read generation");
+    return NumberOr(out.GetResult().GetItem(), "generation", 0);
   }
 
   absl::Status CommitPointer(int32_t partition, int64_t gen,

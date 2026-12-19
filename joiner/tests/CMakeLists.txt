@@ -31,6 +31,7 @@ if(SC_WITH_IO)
     aws_test_env.cc
     io_basics_test.cc
     io_pipeline_test.cc
+    io_spend_test.cc
     sim_streams.cc
   )
   target_link_libraries(io_unit_test PRIVATE sc_io)

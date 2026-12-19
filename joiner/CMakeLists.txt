@@ -77,6 +77,7 @@ if(SC_WITH_IO)
   find_package(AWSSDK CONFIG REQUIRED COMPONENTS core s3 dynamodb)
   find_package(spdlog CONFIG REQUIRED)
   find_package(nlohmann_json CONFIG REQUIRED)
+  find_package(redis++ CONFIG REQUIRED)
 
   add_library(sc_io STATIC
     io/ckpt_store.cc
@@ -85,6 +86,7 @@ if(SC_WITH_IO)
     io/failpoints.cc
     io/fencing.cc
     io/kafka_source.cc
+    io/redis_spend.cc
     io/router.cc
     io/s3_store.cc
     io/writer.cc
@@ -98,6 +100,7 @@ if(SC_WITH_IO)
       aws-cpp-sdk-s3
       aws-cpp-sdk-dynamodb
       spdlog::spdlog
+      redis++::redis++_static
       absl::synchronization
     PRIVATE
       nlohmann_json::nlohmann_json
