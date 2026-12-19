@@ -61,6 +61,7 @@ type Record struct {
 	Value     []byte // serialized Envelope
 	EventMs   int64
 	Kind      string // "impression", "click", "heartbeat"
+	Future    bool   // live: stamped 1 year ahead (future_ts_prob)
 }
 
 // pending is a record waiting for its delivery time, or a heartbeat tick.

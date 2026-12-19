@@ -8,6 +8,12 @@ S3_ENDPOINT="${S3_ENDPOINT:-http://localhost:4566}"
 BROKERS="${BROKERS:-localhost:9092}"
 NUM_PARTITIONS="${NUM_PARTITIONS:-16}"
 REDIS_ADDR="${REDIS_ADDR:-localhost:6379}"
+# Worker slot i serves Admin gRPC on ADMIN_PORT_BASE+i and /metrics on
+# METRICS_PORT_BASE+i, so several workers can share the host.
+ADMIN_PORT_BASE="${ADMIN_PORT_BASE:-19100}"
+METRICS_PORT_BASE="${METRICS_PORT_BASE:-19200}"
+GEN_HTTP="${GEN_HTTP:-127.0.0.1:18081}"
+DASH_HTTP="${DASH_HTTP:-127.0.0.1:18080}"
 
 # LocalStack accepts any credentials; never fall back to the instance
 # metadata service.
@@ -91,9 +97,11 @@ all_done() {
 }
 
 # Exit statuses the supervisor expects: a failpoint (137) or a fenced worker
-# (5, HANDOFF.md 6.4). Anything else fails the scenario.
+# (5, HANDOFF.md 6.4); scenarios that drain workers add 0 to SUP_OK_RC.
+# Anything else fails the scenario.
 EXIT_FAILPOINT=137
 EXIT_FENCED=5
+SUP_OK_RC="${SUP_OK_RC:-$EXIT_FAILPOINT $EXIT_FENCED}"
 
 SUP_PIDS=()  # worker pid per slot; "" when not running
 
@@ -106,10 +114,13 @@ stop_workers() {
   true
 }
 
-# start_worker SLOT CONFIG LOG FAILPOINTS
+# start_worker SLOT CONFIG LOG FAILPOINTS: the slot's own config adds its
+# admin and metrics ports and worker id "w<slot>".
 start_worker() {
+  jq --arg a "127.0.0.1:$((ADMIN_PORT_BASE + $1))" --arg m "127.0.0.1:$((METRICS_PORT_BASE + $1))" \
+    --arg id "w$1" '. + {admin_addr: $a, metrics_addr: $m, worker_id: $id}' "$2" >"$2.$1"
   echo "=== life ===" >>"$3"
-  STREAMCOMBINER_FAILPOINTS="$4" "$WORKER" --config "$2" >>"$3" 2>&1 &
+  STREAMCOMBINER_FAILPOINTS="$4" "$WORKER" --config "$2.$1" >>"$3" 2>&1 &
   SUP_PIDS[$1]=$!
 }
 
@@ -144,7 +155,7 @@ supervise() {
       rc=0
       wait "$pid" || rc=$?
       echo "=== exited rc=$rc ===" >>"$work/$name.$i.log"
-      [[ $rc -eq $EXIT_FAILPOINT || $rc -eq $EXIT_FENCED ]] ||
+      [[ " $SUP_OK_RC " == *" $rc "* ]] ||
         die "$run: worker $i exited with $rc (see $work/$name.$i.log)"
       SUP_PIDS[$i]=""
       [[ " ${SUP_NO_RESTART:-} " == *" $i "* ]] ||
@@ -199,3 +210,120 @@ write_dataset() {
     --batch-max-event-span-ms "${BATCH_T:-2000}")
   write_done_patterns "$3/done.patterns"
 }
+
+# --- live scenarios -------------------------------------------------------
+
+BG_PIDS=()        # generator, dashboard
+PAUSED_INFRA=()   # compose services a scenario paused
+
+# build_tools DIR: the generator, dashboard, reconcile and rebuild-spend.
+build_tools() {
+  mkdir -p "$1"
+  (cd "$ROOT" && go build -o "$1/" ./generator ./dashboard ./reconcile/cmd/reconcile ./tools/rebuild-spend)
+}
+
+# Stops everything a live scenario started, and unpauses any infra it
+# paused (also from an EXIT trap, so a failed scenario leaves no frozen
+# LocalStack or Redis behind).
+live_cleanup() {
+  local svc pid
+  for svc in ${PAUSED_INFRA[@]+"${PAUSED_INFRA[@]}"}; do
+    "${COMPOSE[@]}" unpause "$svc" >/dev/null 2>&1 || true
+  done
+  stop_workers
+  for pid in ${BG_PIDS[@]+"${BG_PIDS[@]}"}; do kill -TERM "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+
+infra_pause() {
+  PAUSED_INFRA+=("$1")
+  "${COMPOSE[@]}" pause "$1" >/dev/null
+}
+infra_unpause() {
+  "${COMPOSE[@]}" unpause "$1" >/dev/null
+  local kept=() svc
+  for svc in ${PAUSED_INFRA[@]+"${PAUSED_INFRA[@]}"}; do [[ $svc == "$1" ]] || kept+=("$svc"); done
+  PAUSED_INFRA=(${kept[@]+"${kept[@]}"})
+}
+
+# start_generator BIN RUN LOG [flags...]: live mode, knobs API on GEN_HTTP.
+start_generator() {
+  local bin="$1" run="$2" logf="$3"
+  shift 3
+  "$bin/generator" --mode live --brokers "$BROKERS" --redis "$REDIS_ADDR" --run-id "$run" \
+    --http "$GEN_HTTP" --campaigns "$ROOT/generator/campaigns.yaml" \
+    --partitions "$NUM_PARTITIONS" --click-window-ms "${CLICK_WINDOW_MS:-600000}" "$@" >"$logf" 2>&1 &
+  BG_PIDS+=($!)
+  wait_for 30 "the generator API" curl -sf "http://$GEN_HTTP/knobs" -o /dev/null
+}
+
+# start_dashboard BIN RUN N LOG: the dashboard over worker slots 0..N-1.
+start_dashboard() {
+  local workers="" i
+  for ((i = 0; i < $3; i++)); do workers+="${workers:+,}w$i=127.0.0.1:$((ADMIN_PORT_BASE + i))"; done
+  "$1/dashboard" --http "$DASH_HTTP" --redis "$REDIS_ADDR" --run-id "$2" \
+    --generator "http://$GEN_HTTP" --workers "$workers" >"$4" 2>&1 &
+  BG_PIDS+=($!)
+  wait_for 30 "the dashboard" curl -sf "http://$DASH_HTTP/api/state" -o /dev/null
+}
+
+# dash JQ: evaluates a jq filter over the dashboard's current state.
+dash() { curl -sf "http://$DASH_HTTP/api/state" | jq -r "$1"; }
+# gen_stats JQ: the same over the generator's stats.
+gen_stats() { curl -sf "http://$GEN_HTTP/stats" | jq -r "$1"; }
+knobs() { curl -sf -X POST "http://$GEN_HTTP/knobs" -d "$1" -o /dev/null || die "knobs $1 refused"; }
+
+# wait_for SECONDS DESCRIPTION COMMAND...
+wait_for() {
+  local deadline=$((SECONDS + $1)) what="$2"
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    ((SECONDS < deadline)) || die "timed out waiting for $what"
+    sleep 1
+  done
+}
+
+# reconcile_run BIN RUN OUT: runs reconcile, output to OUT; status 1 unless
+# clean.
+reconcile_run() {
+  "$1/reconcile" --endpoint "$S3_ENDPOINT" --redis "$REDIS_ADDR" --run-id "$2" \
+    --lateness-ms "${LATENESS_MS:-5000}" --grace-ms "${GRACE_MS:-10000}" >"$3" 2>&1
+}
+
+# reconcile_clean BIN RUN OUT: reconciliation must be clean. It is exact
+# while traffic flows (reconcile/check: Redis is read before S3), so no
+# retries.
+reconcile_clean() {
+  reconcile_run "$1" "$2" "$3" || { cat "$3" >&2; die "reconciliation of $2 is not clean"; }
+  log "reconcile $2: $(tail -2 "$3" | head -1)"
+}
+
+# start_workers RUN WORK N [JQ]: N unsupervised workers (live scenarios
+# without crashes), logs WORK/w.<slot>.log; JQ edits the shared config.
+start_workers() {
+  local cfg="$2/$1.json" i
+  write_worker_config "$cfg" "$1"
+  if [[ -n "${4:-}" ]]; then jq "$4" "$cfg" >"$cfg.tmp" && mv "$cfg.tmp" "$cfg"; fi
+  SUP_PIDS=()
+  for ((i = 0; i < $3; i++)); do start_worker "$i" "$cfg" "$2/w.$i.log" ""; done
+}
+
+workers_alive() {
+  local pid
+  for pid in "${SUP_PIDS[@]}"; do kill -0 "$pid" 2>/dev/null || return 1; done
+}
+
+# caught_up: the group has settled (every worker the dashboard knows owns a
+# partition: a later joiner triggers a rebalance) and every partition is
+# RUNNING with both watermark lags in [0, LAG_OK_MS] (lag = wall clock −
+# watermark; about L when current).
+LAG_OK_MS="${LAG_OK_MS:-10000}"
+caught_up() {
+  [[ $(dash "[.workers[] | select((.partitions // []) | length == 0)] | length") == 0 ]] &&
+    [[ $(dash "[.partitions[] | select(.state == \"RUNNING\" and .imp_lag_ms >= 0 and
+    .imp_lag_ms <= $LAG_OK_MS and .click_lag_ms >= 0 and .click_lag_ms <= $LAG_OK_MS)] | length") \
+      == "$NUM_PARTITIONS" ]]
+}
+
+# batches_done WORK: completed batch writes so far, over all worker logs.
+batches_done() { cat "$1"/w.*.log | grep -c "batch_done" || true; }

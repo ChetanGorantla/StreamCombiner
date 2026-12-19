@@ -53,4 +53,6 @@ crashes=$(cat "${B_LOGS[@]}" | grep -cE 'FAILPOINT fired|=== kill -9 ===' || tru
 
 check_clean "$WORK"/a.*.log "${B_LOGS[@]}"
 diff_runs "$RUN_A" "$RUN_B"
+build_tools "$WORK/bin"
+reconcile_clean "$WORK/bin" "$RUN_B" "$WORK/reconcile.txt"
 log "PASS replay_diff: $WORKERS workers, $crashes crashes in run B, outputs and spend identical (logs: $WORK)"

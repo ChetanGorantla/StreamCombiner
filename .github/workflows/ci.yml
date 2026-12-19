@@ -164,6 +164,22 @@ jobs:
         run: tests/e2e/zombie.sh
       - name: budget
         run: tests/e2e/budget.sh
+      - name: stuck_partition
+        run: tests/e2e/stuck_partition.sh
+      - name: future_ts
+        run: tests/e2e/future_ts.sh
+      - name: s3_outage
+        run: tests/e2e/s3_outage.sh
+      - name: redis_outage
+        run: tests/e2e/redis_outage.sh
+      - name: retention_gap
+        run: tests/e2e/retention_gap.sh
+      - name: drain
+        env:
+          IMPRESSIONS: "2000000"
+          DRAIN_EVERY_S: "3"
+          TIMEOUT_S: "900"
+        run: tests/e2e/drain.sh
       - if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --tail=200
       - if: always()

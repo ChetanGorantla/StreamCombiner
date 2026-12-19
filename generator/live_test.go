@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/heap"
 	"reflect"
 	"testing"
 )
@@ -93,7 +94,30 @@ func TestFutureStamps(t *testing.T) {
 	k := baseKnobs()
 	k.FutureTsProb = 1
 	g := testLive(t, k)
-	if got := g.stamp(5, k); got != 5+futureTsOffsetMs {
-		t.Fatalf("stamp = %d", got)
+	if got, future := g.stamp(5, k); got != 5+futureTsOffsetMs || !future {
+		t.Fatalf("stamp = %d, %v", got, future)
+	}
+	// Every sent copy is counted, by kind.
+	var sent []Record
+	for i := 0; i < 50; i++ {
+		g.impression(1_000, k, nil)
+	}
+	for g.h.Len() > 0 {
+		g.emit(heap.Pop(&g.h).(pending).rec, k, func(r Record) { sent = append(sent, r) })
+	}
+	var imps, clicks int64
+	for _, r := range sent {
+		if !r.Future {
+			t.Fatal("a record escaped future stamping at probability 1")
+		}
+		if r.Kind == "impression" {
+			imps++
+		} else {
+			clicks++
+		}
+	}
+	s := g.Stats()
+	if s.FutureImpressions != imps || s.FutureClicks != clicks || imps != 50 {
+		t.Fatalf("stats %d/%d, sent %d/%d", s.FutureImpressions, s.FutureClicks, imps, clicks)
 	}
 }
