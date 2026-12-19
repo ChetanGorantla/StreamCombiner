@@ -34,7 +34,7 @@ func loadCampaigns(path string) ([]Campaign, error) {
 	}
 	seen := map[int64]bool{}
 	for _, c := range doc.Campaigns {
-		if c.ID <= 0 || c.CPCMicros <= 0 || c.Weight <= 0 || seen[c.ID] {
+		if c.ID <= 0 || c.CPCMicros <= 0 || c.DailyBudgetMicros < 0 || c.Weight <= 0 || seen[c.ID] {
 			return nil, fmt.Errorf("%s: invalid campaign %+v", path, c)
 		}
 		seen[c.ID] = true
