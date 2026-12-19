@@ -7,6 +7,7 @@ WORKER="${WORKER:-$ROOT/build/ci/streamcombiner-worker}"
 S3_ENDPOINT="${S3_ENDPOINT:-http://localhost:4566}"
 BROKERS="${BROKERS:-localhost:9092}"
 NUM_PARTITIONS="${NUM_PARTITIONS:-16}"
+REDIS_ADDR="${REDIS_ADDR:-localhost:6379}"
 
 # LocalStack accepts any credentials; never fall back to the instance
 # metadata service.
@@ -26,7 +27,7 @@ reset_topics() {
   kafka_topics --delete --topic impressions >/dev/null 2>&1 || true
   kafka_topics --delete --topic clicks >/dev/null 2>&1 || true
   for _ in $(seq 1 60); do
-    kafka_topics --list | grep -qxE 'impressions|clicks' || break
+    kafka_topics --list | grep -xE 'impressions|clicks' >/dev/null || break
     sleep 1
   done
   NUM_PARTITIONS="$NUM_PARTITIONS" "${COMPOSE[@]}" run --rm kafka-init >/dev/null
@@ -47,6 +48,7 @@ write_worker_config() {
   "brokers": "$BROKERS",
   "s3_endpoint": "$S3_ENDPOINT",
   "dynamodb_endpoint": "$S3_ENDPOINT",
+  "redis_addr": "$REDIS_ADDR",
   "core": {
     "num_partitions": $NUM_PARTITIONS,
     "click_window_ms": ${CLICK_WINDOW_MS:-600000},
@@ -76,10 +78,124 @@ write_done_patterns() {
   [[ $(wc -l <"$out") -eq $NUM_PARTITIONS ]] || die "expected $NUM_PARTITIONS partitions in $out"
 }
 
-# all_done LOG PATTERNS: every partition's output is complete.
+# all_done PATTERNS LOG...: every partition's output is complete, according
+# to the logs of all the run's workers.
 all_done() {
-  local pat
+  local pats="$1" pat
+  shift
   while read -r pat; do
-    grep -qE -- "$pat" "$1" || return 1
-  done <"$2"
+    # grep reads the files itself: `cat | grep -q` would fail under pipefail
+    # when grep exits early and cat gets SIGPIPE.
+    grep -qE -- "$pat" "$@" || return 1
+  done <"$pats"
+}
+
+# Exit statuses the supervisor expects: a failpoint (137) or a fenced worker
+# (5, HANDOFF.md 6.4). Anything else fails the scenario.
+EXIT_FAILPOINT=137
+EXIT_FENCED=5
+
+SUP_PIDS=()  # worker pid per slot; "" when not running
+
+# Kills every worker the supervisor started (also from an EXIT trap).
+stop_workers() {
+  local pid
+  for pid in ${SUP_PIDS[@]+"${SUP_PIDS[@]}"}; do
+    [[ -n "$pid" ]] && kill -CONT "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+  done
+  true
+}
+
+# start_worker SLOT CONFIG LOG FAILPOINTS
+start_worker() {
+  echo "=== life ===" >>"$3"
+  STREAMCOMBINER_FAILPOINTS="$4" "$WORKER" --config "$2" >>"$3" 2>&1 &
+  SUP_PIDS[$1]=$!
+}
+
+# supervise RUN_ID WORKDIR NAME N FAILPOINTS KILLS
+#
+# Runs N workers for RUN_ID, logging to WORKDIR/NAME.<slot>.log, until every
+# partition's output is complete (WORKDIR/done.patterns); then SIGTERM.
+# A worker that exits 137 or 5 is restarted, unless its slot is listed in
+# SUP_NO_RESTART. With KILLS=1, a random worker gets kill -9 every
+# KILL_MIN_S..KILL_MAX_S seconds. Optional hooks, called every second:
+# SUP_HOOK ELAPSED_S, and SUP_READY (the run may only finish once it
+# returns 0).
+supervise() {
+  local run="$1" work="$2" name="$3" n="$4" fps="$5" kills="$6"
+  local cfg="$work/$run.json" i rc pid start=$SECONDS deadline next_kill
+  write_worker_config "$cfg" "$run"
+  SUP_PIDS=()
+  for ((i = 0; i < n; i++)); do start_worker "$i" "$cfg" "$work/$name.$i.log" "$fps"; done
+  deadline=$((SECONDS + ${TIMEOUT_S:-1800}))
+  next_kill=$((SECONDS + KILL_MIN_S + RANDOM % (KILL_MAX_S - KILL_MIN_S + 1)))
+  while :; do
+    sleep 1
+    [[ -z "${SUP_HOOK:-}" ]] || "$SUP_HOOK" $((SECONDS - start))
+    if all_done "$work/done.patterns" "$work/$name".*.log &&
+      { [[ -z "${SUP_READY:-}" ]] || "$SUP_READY"; }; then
+      break
+    fi
+    for ((i = 0; i < n; i++)); do
+      pid="${SUP_PIDS[$i]}"
+      [[ -n "$pid" ]] || continue
+      kill -0 "$pid" 2>/dev/null && continue
+      rc=0
+      wait "$pid" || rc=$?
+      echo "=== exited rc=$rc ===" >>"$work/$name.$i.log"
+      [[ $rc -eq $EXIT_FAILPOINT || $rc -eq $EXIT_FENCED ]] ||
+        die "$run: worker $i exited with $rc (see $work/$name.$i.log)"
+      SUP_PIDS[$i]=""
+      [[ " ${SUP_NO_RESTART:-} " == *" $i "* ]] ||
+        start_worker "$i" "$cfg" "$work/$name.$i.log" "$fps"
+    done
+    if ((kills && SECONDS >= next_kill)); then
+      i=$((RANDOM % n))
+      pid="${SUP_PIDS[$i]}"
+      if [[ -n "$pid" ]]; then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" || true
+        echo "=== kill -9 ===" >>"$work/$name.$i.log"
+        start_worker "$i" "$cfg" "$work/$name.$i.log" "$fps"
+      fi
+      next_kill=$((SECONDS + KILL_MIN_S + RANDOM % (KILL_MAX_S - KILL_MIN_S + 1)))
+    fi
+    ((SECONDS < deadline)) || die "$run: not done after ${TIMEOUT_S:-1800}s (see $work/$name.*.log)"
+  done
+  for pid in ${SUP_PIDS[@]+"${SUP_PIDS[@]}"}; do
+    [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null
+  done
+  for pid in ${SUP_PIDS[@]+"${SUP_PIDS[@]}"}; do
+    [[ -n "$pid" ]] && { wait "$pid" || true; }
+  done
+  SUP_PIDS=()
+  log "$run: done in $((SECONDS - start))s, $(cat "$work/$name".*.log | grep -c '=== life ===') worker lives"
+}
+
+# check_clean LOG...: no nondeterminism and no failed partition.
+check_clean() {
+  local nd failed
+  nd=$(cat "$@" | grep -c "nondeterminism_detected key=" || true)
+  failed=$(cat "$@" | grep -c partition_failed || true)
+  ((nd == 0)) || die "nondeterminism_detected $nd times"
+  ((failed == 0)) || die "partition_failed $failed times"
+}
+
+# diff_runs A B: same output keys and bytes, same Redis spend.
+diff_runs() {
+  (cd "$ROOT" && go run ./tools/diff-runs --endpoint "$S3_ENDPOINT" --redis "$REDIS_ADDR" "$1" "$2") ||
+    die "runs $1 and $2 differ"
+}
+
+# write_dataset SEED IMPRESSIONS WORKDIR: fresh topics, a dataset, and the
+# completion patterns for it.
+write_dataset() {
+  log "resetting topics and writing dataset (seed=$1, impressions=$2)"
+  reset_topics
+  (cd "$ROOT" && go run ./generator --mode dataset --brokers "$BROKERS" \
+    --seed "$1" --impressions "$2" --partitions "$NUM_PARTITIONS" \
+    --click-window-ms "${CLICK_WINDOW_MS:-600000}" \
+    --batch-max-event-span-ms "${BATCH_T:-2000}")
+  write_done_patterns "$3/done.patterns"
 }
