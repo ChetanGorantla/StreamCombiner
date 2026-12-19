@@ -107,6 +107,7 @@ void AppendSummaryLine(const Batch& b, std::string* out) {
   IntField("unjoined", c.unjoined, out);
   IntField("invalid", c.invalid, out);
   IntField("quarantined", c.quarantined, out);
+  IntField("pending_clicks", b.pending_clicks, out);
   out->append("}\n");
 }
 

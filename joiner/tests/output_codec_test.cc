@@ -49,6 +49,7 @@ Batch GoldenBatch() {
           1'798'761'600'000, 0, 40123),
   };
   b.summary = BatchCounts{150, 6, 47, 1, 1, 1, 1, 2, 1};
+  b.pending_clicks = 3;
   return b;
 }
 

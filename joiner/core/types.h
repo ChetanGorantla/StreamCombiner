@@ -24,7 +24,7 @@ struct Config {
   int64_t checkpoint_every_batches = 15;    // K
   int64_t full_snapshot_every_checkpoints = 10;
   std::string run_id = "dev";
-  std::string output_version = "v1";
+  std::string output_version = "v2";
   std::string code_version = "dev";  // stamped into checkpoints
 };
 

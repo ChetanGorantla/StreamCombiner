@@ -29,7 +29,7 @@ func main() {
 		endpoint = flag.String("endpoint", os.Getenv("SC_S3_ENDPOINT"), "S3 endpoint (LocalStack); empty = AWS")
 		bucket   = flag.String("bucket", "streamcombiner", "bucket")
 		region   = flag.String("region", "us-east-1", "region")
-		version  = flag.String("output-version", "v1", "output version")
+		version  = flag.String("output-version", "v2", "output version")
 		redisAdr = flag.String("redis", "localhost:6379", "Redis address; empty skips the spend comparison")
 	)
 	flag.Parse()

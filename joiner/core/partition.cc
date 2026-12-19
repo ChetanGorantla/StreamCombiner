@@ -64,7 +64,7 @@ int PartitionCore::Run(std::vector<Batch>* out, int max_batches) {
     const std::array<int64_t, kNumTopics> next = {
         shard_.next_offset(Topic::kImpressions),
         shard_.next_offset(Topic::kClicks)};
-    Batch b = batcher_.Cut(next);
+    Batch b = batcher_.Cut(next, static_cast<int64_t>(shard_.parked_clicks()));
     if (b.batch_seq % cfg_.checkpoint_every_batches ==
         cfg_.checkpoint_every_batches - 1) {
       b.checkpoint = MakeSnapshot();

@@ -142,7 +142,7 @@ TEST(WriterTest, WritesFileThenCheckpointObjectsThenPointer) {
   s3.fail_next = 2;  // transient errors are retried
   EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);
 
-  const std::string key = OutputObjectKey("R", "v1", b);
+  const std::string key = OutputObjectKey("R", cfg.output_version, b);
   EXPECT_EQ(s3.objects.at(key), EncodeBatchFile(b));
   EXPECT_EQ(s3.meta.at(key).at("code-version"), cfg.code_version);
   const std::string prefix =
@@ -172,7 +172,7 @@ TEST(WriterTest, ReplayOfIdenticalBytesIsFineDifferentBytesAreDetected) {
   EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);
   EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);  // replay after a crash
   EXPECT_EQ(sink.nondeterminism_detected(), 0);
-  const std::string key = OutputObjectKey("R", "v1", b);
+  const std::string key = OutputObjectKey("R", cfg.output_version, b);
   const std::string original = s3.objects.at(key);
 
   b.records[0].cost_micros += 1;  // same key, different bytes
