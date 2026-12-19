@@ -198,6 +198,9 @@ defined differently.
 
 ## D-011 TimeBins grows instead of asserting on overflow (phase 1)
 
+*Superseded by D-019 (owner decision): the ring has a fixed size and never
+grows. Kept for the analysis of why the spec's assert was wrong.*
+
 **Decision.** The ring starts at the spec's size,
 `ceil((W + L + clamp + 2·bin) / bin)`. If an insert would make the live span
 exceed capacity, it doubles and re-slots the live bins. HANDOFF.md 4.5 calls
@@ -238,7 +241,8 @@ sequence (invariant 4).
 ## D-013 Status names in output files (phase 1)
 
 **Decision.** `BILLABLE`, `NON_BILLABLE_REPEAT`, `UNJOINED`,
-`INVALID_OUTSIDE_WINDOW`, `INVALID_BEFORE_IMPRESSION`, `QUARANTINED_FUTURE_TS`
+`INVALID_OUTSIDE_WINDOW`, `INVALID_BEFORE_IMPRESSION`, `QUARANTINED_TIMESTAMP`
+(originally `QUARANTINED_FUTURE_TS`; renamed by D-020)
 (the enum names in upper snake case; HANDOFF.md shows only `BILLABLE` and
 `BATCH_SUMMARY`). Records without an impression (unjoined, quarantined) carry
 the click's `impression_id` and zeros for `campaign_id`, `ad_id`,
@@ -327,3 +331,82 @@ The `ci` preset (RelWithDebInfo) keeps `assert`s on (`-O2 -g`, no
 `NDEBUG`), and is `make test`'s default.
 
 **Exactly-once.** Unaffected (build configuration).
+
+## D-019 Fixed-size TimeBins with a jumping frontier (phase 1, owner decision)
+
+**Decision.** Replaces D-011. Each ring has exactly
+`ceil((W + L + future_clamp + 2·bin) / bin)` slots for the life of the shard,
+so memory never depends on the event-time span of the data. A large gap only
+costs time, and at most one pass over the ring.
+- **Start.** The first non-quarantined record (any kind) sets both rings'
+  window to end at its bin: `[bin − slots + 1, bin]`. Until then nothing is
+  stored. A quarantined record never starts them.
+- **Advance(target)** (watermark-driven, HANDOFF.md 4.5) evicts every
+  non-empty bin below the target, oldest first, then sets the frontier to the
+  target. When the target is a ring-length or more ahead, that means evicting
+  every live bin and setting the frontier directly: O(slots), never O(gap).
+- **Insert past the window** (bin ≥ frontier + slots) first advances to
+  `bin − slots + 1`, evicting what falls off the back, then inserts. The owner
+  specified a fixed size and jumping advances. This is the consequence I
+  inferred for inserts, which the fixed size forces: the alternative,
+  rejecting the newest record, would drop current data to keep stale data.
+- **Insert below the frontier** fails. An impression is then not stored
+  (`impressions_not_stored`). A click that would have been parked is emitted
+  as `kUnjoined` at once (`clicks_below_frontier`). That keeps conservation:
+  it can never be resolved later.
+- The first frontier is clamped so its start time is representable in ms,
+  and it round-trips through checkpoints.
+
+**What it costs.** When the ring slides on insert, it evicts impressions and
+parked clicks the watermarks still consider live. Some joins that the
+unbounded spec would make become `UNJOINED` instead, but only after an
+event-time jump longer than the ring (about W + L + clamp), e.g. a producer
+outage. Under-billing in that pathological case, never double billing.
+
+**Exactly-once.** Holds. The frontier is a pure function of the merged
+record sequence and is checkpointed; bin contents beyond the frontier are not
+semantically load-bearing (stale entries only find nothing). Restore rejects
+a snapshot with entries outside its window, or with only one ring started.
+Verified: chunking and crash invariance over 200 trials each, on datasets
+that now include a 2 h outage and stale first records. Across the 20
+datasets, inserts slide the ring 178 times, advances jump a full ring-length
+60 times, and 12 records land below the frontier.
+
+## D-020 Past clamp; one quarantine status (phase 1, owner decision)
+
+**Decision.** A record is also quarantined when
+`event_time < broker_time − past_clamp_ms` (default 604,800,000 = 7 days),
+evaluated with saturating arithmetic before merging, exactly like the future
+clamp. Both clamps produce one status: `kQuarantinedFutureTs` is renamed
+`kQuarantinedTimestamp`, written `QUARANTINED_TIMESTAMP`.
+
+**Why 7 days, not tight.** Dataset mode stamps events up to 24 h in the past
+on purpose, and producers can legitimately ship buffered logs hours late.
+Records older than 7 days would be unjoined anyway, so quarantining them
+loses nothing. The clamp is not what bounds memory; D-019 does that, for
+records inside the clamp too.
+
+**Exactly-once.** Unaffected: quarantine is a pure function of the record.
+The output encoding changes (status name), which is fine before any output
+exists. Once outputs exist, a change like this would need an
+`output_version` bump.
+
+## D-021 Dataset streams end with a sentinel heartbeat (phase 1, owner decision)
+
+**Decision.** The phase-2 dataset generator ends each topic-partition with
+the terminal heartbeat (`last_time + W + 60 s`, HANDOFF.md 7.1), then a
+sentinel heartbeat at `terminal + T + 1 s`. The simulation streams do the
+same, with the T of the config they run under.
+
+**Why.** Two rules interact. The merge processes a record only when the
+other topic also has one buffered (4.2), so the last record of a stream
+waits forever in a worker. And a batch is cut only by the N/T rule
+(invariant 4), so the batch holding the terminal flush needs a later record
+at least T past its first one. With sentinels on both topics: the click
+terminal heartbeat is processed (the impression sentinel is buffered), then
+the impression sentinel is processed (ties go to impressions) and cuts the
+batch. The click-topic sentinel is never processed. So, strictly, one of the
+two sentinels is processed. Reconciliation must not expect the click
+sentinel in any `in_heartbeats` count.
+
+**Exactly-once.** Unaffected (input shape only).
