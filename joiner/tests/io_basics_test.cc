@@ -136,7 +136,7 @@ TEST(WriterTest, WritesFileThenCheckpointObjectsThenPointer) {
   FakePartitionTable table;
   ASSERT_TRUE(table.Claim(3).ok());
   io::CheckpointStore ckpt(&s3, &table, "R", "test");
-  io::S3BatchSink sink(&s3, &ckpt, cfg);
+  io::S3BatchSink sink(&s3, &ckpt, nullptr, cfg);
   const Batch b = CheckpointedBatch(cfg);
   ASSERT_TRUE(b.has_file());
   s3.fail_next = 2;  // transient errors are retried
@@ -167,7 +167,7 @@ TEST(WriterTest, ReplayOfIdenticalBytesIsFineDifferentBytesAreDetected) {
   FakePartitionTable table;
   ASSERT_TRUE(table.Claim(3).ok());
   io::CheckpointStore ckpt(&s3, &table, "R", "test");
-  io::S3BatchSink sink(&s3, &ckpt, cfg);
+  io::S3BatchSink sink(&s3, &ckpt, nullptr, cfg);
   Batch b = CheckpointedBatch(cfg);
   EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);
   EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);  // replay after a crash
@@ -187,10 +187,68 @@ TEST(WriterTest, PointerConditionFailureIsFenced) {
   FakePartitionTable table;
   ASSERT_TRUE(table.Claim(3).ok());
   io::CheckpointStore ckpt(&s3, &table, "R", "test");
-  io::S3BatchSink sink(&s3, &ckpt, cfg);
+  io::S3BatchSink sink(&s3, &ckpt, nullptr, cfg);
   EXPECT_EQ(sink.Write(/*gen=*/2, CheckpointedBatch(cfg)),
             io::WriteResult::kFenced);
   EXPECT_TRUE(table.commits.empty());
+}
+
+TEST(WriterTest, SpendIsAppliedBeforeTheCheckpointCommits) {
+  const Config cfg = WriterTestConfig();
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  ASSERT_TRUE(table.Claim(3).ok());
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  FakeSpendStore redis;
+  io::SpendApplier spend(&redis, 100, [](int32_t) {});
+  io::S3BatchSink sink(&s3, &ckpt, &spend, cfg);
+  const Batch b = CheckpointedBatch(cfg);
+  ASSERT_FALSE(b.spend.empty());
+  EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);
+  // Applied inline (Redis up), so it is in before the pointer moved.
+  EXPECT_EQ(redis.applied.at(3), b.batch_seq);
+  EXPECT_EQ(redis.spend.at({b.spend[0].utc_day, b.spend[0].campaign_id}),
+            b.spend[0].micros);
+  EXPECT_EQ(table.commits.size(), 1u);
+  EXPECT_EQ(sink.Write(1, b), io::WriteResult::kOk);  // replay: DUPLICATE
+  EXPECT_EQ(redis.spend.at({b.spend[0].utc_day, b.spend[0].campaign_id}),
+            b.spend[0].micros);
+}
+
+TEST(WriterTest, RedisDownDoesNotBlockOutputOrCheckpoints) {
+  const Config cfg = WriterTestConfig();
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  ASSERT_TRUE(table.Claim(3).ok());
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  FakeSpendStore redis;
+  redis.SetDown(true);
+  io::SpendApplier spend(&redis, 100, [](int32_t) {});
+  io::S3BatchSink sink(&s3, &ckpt, &spend, cfg);
+  EXPECT_EQ(sink.Write(1, CheckpointedBatch(cfg)), io::WriteResult::kOk);
+  EXPECT_EQ(table.commits.size(), 1u);  // invariant 9
+  EXPECT_EQ(spend.Pending(3), 1u);
+}
+
+TEST(WriterTest, RedisFencedStopsBeforeTheCheckpoint) {
+  const Config cfg = WriterTestConfig();
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  ASSERT_TRUE(table.Claim(3).ok());
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  FakeSpendStore redis;
+  redis.gen[3] = 2;  // a newer owner already wrote spend
+  io::SpendApplier spend(&redis, 100, [](int32_t) {});
+  io::S3BatchSink sink(&s3, &ckpt, &spend, cfg);
+  EXPECT_EQ(sink.Write(1, CheckpointedBatch(cfg)), io::WriteResult::kFenced);
+  EXPECT_TRUE(table.commits.empty());
+}
+
+TEST(FakePartitionTableTest, EveryClaimIsANewGeneration) {
+  FakePartitionTable table;
+  EXPECT_EQ(table.Claim(4)->generation, 1);
+  EXPECT_EQ(table.Claim(4)->generation, 2);
+  EXPECT_EQ(*table.CurrentGeneration(4), 2);
 }
 
 TEST(CheckpointStoreTest, NoPointerMeansFreshStart) {

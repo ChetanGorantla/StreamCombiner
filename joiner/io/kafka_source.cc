@@ -35,12 +35,13 @@ void SetOrDie(RdKafka::Conf* conf, const std::string& k, const std::string& v) {
 
 KafkaSource::KafkaSource(const WorkerConfig& cfg, Router* router,
                          WriterPool* writer, PartitionTable* table,
-                         CheckpointStore* checkpoints)
+                         CheckpointStore* checkpoints, SpendApplier* spend)
     : cfg_(cfg),
       router_(router),
       writer_(writer),
       table_(table),
-      checkpoints_(checkpoints) {}
+      checkpoints_(checkpoints),
+      spend_(spend) {}
 
 KafkaSource::~KafkaSource() = default;
 
@@ -79,6 +80,7 @@ void KafkaSource::rebalance_cb(RdKafka::KafkaConsumer* c,
   if (err == RdKafka::ERR__ASSIGN_PARTITIONS) {
     Assign(c, parts);
   } else if (err == RdKafka::ERR__REVOKE_PARTITIONS) {
+    if (c->assignment_lost()) CheckLostAssignment();
     RevokeAll(c);
   } else {
     spdlog::error("rebalance error: {}", RdKafka::err2str(err));
@@ -133,7 +135,7 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
     const int64_t next_clk = core->shard().next_offset(Topic::kClicks);
     writer_->AddPartition(p, claim->generation);
     router_->AddPartition(p, std::move(*core));
-    owned_.insert(p);
+    owned_[p] = claim->generation;
     failed_.erase(p);
     assign.push_back(
         RdKafka::TopicPartition::create(kImpressionsTopic, p, next_imp));
@@ -153,9 +155,10 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
 void KafkaSource::RevokeAll(RdKafka::KafkaConsumer* c) {
   // Drop open batches (never cut early), let completed ones finish writing,
   // then discard state (HANDOFF.md 5.2).
-  for (int32_t p : owned_) {
+  for (const auto& [p, gen] : owned_) {
     router_->RemovePartition(p);
     writer_->DrainAndRemove(p);
+    if (spend_ != nullptr) spend_->DropPartition(p);
     spdlog::info("revoked p{}", p);
   }
   owned_.clear();
@@ -169,6 +172,7 @@ void KafkaSource::FailPartition(int32_t p, const std::string& reason) {
   if (owned_.erase(p) > 0) {
     router_->RemovePartition(p);
     writer_->DrainAndRemove(p);
+    if (spend_ != nullptr) spend_->DropPartition(p);
   }
   failed_.insert(p);
   for (Topic t : {Topic::kImpressions, Topic::kClicks}) SetPaused(p, t, true);
@@ -206,18 +210,27 @@ void KafkaSource::ResumeDrained() {
   for (const auto& [p, ti] : ready) SetPaused(p, static_cast<Topic>(ti), false);
 }
 
-void KafkaSource::RequestStop(int32_t p, std::string reason) {
-  absl::MutexLock l(stop_mu_);
-  stop_requests_.emplace_back(p, std::move(reason));
+void KafkaSource::Fenced(int32_t p) {
+  spdlog::error("FENCED p{}: another generation owns it; stopping the worker",
+                p);
+  fenced_.store(true);
 }
 
-void KafkaSource::HandleStopRequests() {
-  std::vector<std::pair<int32_t, std::string>> reqs;
-  {
-    absl::MutexLock l(stop_mu_);
-    reqs.swap(stop_requests_);
+void KafkaSource::CheckLostAssignment() {
+  // The group dropped this member (e.g. the process was frozen past the
+  // session timeout), so other workers may have claimed its partitions. A
+  // higher generation in the table means it was fenced (HANDOFF.md 6.4).
+  spdlog::warn("assignment lost: checking generations of {} partitions",
+               owned_.size());
+  for (const auto& [p, gen] : owned_) {
+    const absl::StatusOr<int64_t> now =
+        RetryTransient(absl::StrCat("read generation p", p),
+                       [&] { return table_->CurrentGeneration(p); });
+    if (now.ok() && *now > gen) {
+      spdlog::error("FENCED p{} gen={} now owned by gen={}", p, gen, *now);
+      Fenced(p);
+    }
   }
-  for (const auto& [p, reason] : reqs) FailPartition(p, reason);
 }
 
 void KafkaSource::HandleMessage(RdKafka::Message* m) {
@@ -264,13 +277,13 @@ void KafkaSource::HandleMessage(RdKafka::Message* m) {
 }
 
 void KafkaSource::Run(const std::atomic<bool>& stop) {
-  while (!stop.load()) {
+  while (!stop.load() && !fenced_.load()) {
     std::unique_ptr<RdKafka::Message> m(consumer_->consume(100));
     HandleMessage(m.get());
-    HandleStopRequests();
     ResumeDrained();
   }
-  spdlog::info("shutting down: closing the consumer");
+  spdlog::info("shutting down{}: closing the consumer",
+               fenced_.load() ? " (fenced)" : "");
   consumer_->close();  // revokes through rebalance_cb
 }
 

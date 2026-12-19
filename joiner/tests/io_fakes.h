@@ -11,6 +11,7 @@
 #include "absl/synchronization/mutex.h"
 #include "io/fencing.h"
 #include "io/object_store.h"
+#include "io/redis_spend.h"
 #include "io/writer.h"
 
 namespace streamcombiner::testing {
@@ -68,8 +69,12 @@ class FakePartitionTable : public io::PartitionTable {
   absl::StatusOr<io::PartitionClaim> Claim(int32_t p) override {
     absl::MutexLock l(mu_);
     io::PartitionClaim& c = rows[p];
-    if (c.generation == 0) c.generation = 1;
+    ++c.generation;
     return c;
+  }
+  absl::StatusOr<int64_t> CurrentGeneration(int32_t p) override {
+    absl::MutexLock l(mu_);
+    return rows[p].generation;
   }
   absl::Status CommitPointer(int32_t p, int64_t gen, const std::string& key,
                              int64_t batch_seq, const std::string&) override {
@@ -85,6 +90,38 @@ class FakePartitionTable : public io::PartitionTable {
   absl::Mutex mu_;
   std::map<int32_t, io::PartitionClaim> rows;
   std::vector<std::string> commits;
+};
+
+// The HANDOFF.md 5.5 script's semantics, in memory. `down` makes every call
+// fail as if Redis were unreachable.
+class FakeSpendStore : public io::SpendStore {
+ public:
+  absl::StatusOr<io::SpendReply> Apply(const io::SpendUpdate& u) override {
+    absl::MutexLock l(mu_);
+    calls.push_back(u.batch_seq);
+    if (down) return absl::UnavailableError("redis down");
+    int64_t& g = gen[u.partition];
+    if (u.gen < g) return io::SpendReply::kFenced;
+    g = u.gen;
+    auto [it, fresh] = applied.try_emplace(u.partition, -1);
+    if (u.batch_seq <= it->second) return io::SpendReply::kDuplicate;
+    for (const SpendEntry& e : u.spend) {
+      spend[{e.utc_day, e.campaign_id}] += e.micros;
+    }
+    it->second = u.batch_seq;
+    return io::SpendReply::kOk;
+  }
+
+  void SetDown(bool d) {
+    absl::MutexLock l(mu_);
+    down = d;
+  }
+
+  absl::Mutex mu_;
+  bool down = false;
+  std::vector<int64_t> calls;
+  std::map<int32_t, int64_t> gen, applied;
+  std::map<std::pair<int32_t, int64_t>, int64_t> spend;
 };
 
 }  // namespace streamcombiner::testing

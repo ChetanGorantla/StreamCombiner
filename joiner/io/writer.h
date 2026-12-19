@@ -18,6 +18,7 @@
 #include "core/types.h"
 #include "io/ckpt_store.h"
 #include "io/object_store.h"
+#include "io/redis_spend.h"
 
 namespace streamcombiner::io {
 
@@ -31,19 +32,22 @@ class BatchSink {
   virtual WriteResult Write(int64_t gen, const Batch& b) = 0;
 };
 
-// The writer sequence of HANDOFF.md 5.3, minus Redis (phase 3):
+// The writer sequence of HANDOFF.md 5.3:
 //  1. If the batch has records: PUT the encoded file with If-None-Match: *.
 //     On 412, HEAD it: same MD5 means a replay (ok); a different MD5 is
 //     nondeterminism (logged CRITICAL and counted; the write continues).
 //     Transient errors retry forever.               FAILPOINT after_output_put
-//  2. (Redis spend, phase 3.)                        FAILPOINT after_redis
+//  2. If the batch has spend: hand it to the SpendApplier, which applies it
+//     inline or queues it if Redis is unavailable (never blocking steps
+//     after it). An inline FENCED reply means fenced. FAILPOINT after_redis
 //  3. If a checkpoint is attached: write its objects, FAILPOINT
 //     after_ckpt_data, then commit the pointer,     FAILPOINT
 //     after_ckpt_pointer A failed pointer condition means fenced.
 class S3BatchSink : public BatchSink {
  public:
+  // spend may be null (no Redis).
   S3BatchSink(ObjectStore* objects, CheckpointStore* checkpoints,
-              const Config& core);
+              SpendApplier* spend, const Config& core);
 
   WriteResult Write(int64_t gen, const Batch& b) override;
 
@@ -52,6 +56,7 @@ class S3BatchSink : public BatchSink {
  private:
   ObjectStore* objects_;
   CheckpointStore* checkpoints_;
+  SpendApplier* spend_;
   std::string run_id_;
   std::string output_version_;
   std::string code_version_;
