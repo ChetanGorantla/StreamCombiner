@@ -1,0 +1,120 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # HANDOFF.md invariants 1-2: joiner/core stays pure.
+  purity:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check_core_purity.sh --self-test
+      - run: scripts/check_core_purity.sh joiner/core
+
+  proto:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+          version: 1.76.0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: buf lint
+      - run: buf format --diff --exit-code
+      - name: buf breaking
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          base="$PUSH_BEFORE_SHA"
+          if [ "$EVENT" = pull_request ]; then base="$PR_BASE_SHA"; fi
+          if ! git cat-file -e "${base}:buf.yaml" 2>/dev/null; then
+            echo "No proto baseline at '${base}' (first commit?); skipping buf breaking."
+            exit 0
+          fi
+          buf breaking --against ".git#ref=${base}"
+      - name: Generated Go code is up to date
+        run: |
+          buf generate
+          git diff --exit-code -- gen/
+
+  cpp:
+    runs-on: ubuntu-24.04
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/../vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/../vcpkg-bincache
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          pip install --user clang-format==23.1.8
+      - name: Format check
+        run: |
+          files=$(find joiner -type f \( -name '*.h' -o -name '*.cc' \))
+          [ -z "$files" ] || clang-format --dry-run --Werror $files
+      - name: Bootstrap vcpkg at the manifest baseline
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' joiner/vcpkg.json)"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../vcpkg-bincache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('joiner/vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+      - name: Configure
+        run: cd joiner && cmake --preset ci
+      - name: Build
+        run: cmake --build build/ci
+      - name: Unit tests
+        run: cd joiner && ctest --preset ci
+
+  go:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          out=$(gofmt -l $(git ls-files '*.go' | grep -v '^gen/'))
+          [ -z "$out" ] || { echo "gofmt needed: $out"; exit 1; }
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test ./...
+
+  # The S3 conditional-PUT smoke test (HANDOFF.md section 1) against the
+  # same docker-compose stack developers use.
+  integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make up
+      - run: make test-smoke
+      - if: failure()
+        run: docker compose -f deploy/docker-compose.yml logs --tail=200
+      - if: always()
+        run: make down
