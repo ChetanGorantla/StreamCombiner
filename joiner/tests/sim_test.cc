@@ -91,6 +91,9 @@ const std::vector<Dataset>& Datasets() {
       p.seed = 1000 + static_cast<uint64_t>(d);
       p.click_window_ms = ds.cfg.click_window_ms;
       p.skew_tolerance_ms = ds.cfg.skew_tolerance_ms;
+      p.batch_max_event_span_ms = ds.cfg.batch_max_event_span_ms;
+      p.stale_first = d % 2 == 1;
+      if (d % 4 == 2) p.outage_ms = 7'200'000;  // 2 h, far beyond the ring
       ds.streams = GenerateStreams(p);
       ds.reference = RunOneAtATime(ds.streams, ds.cfg, nullptr);
       ds.rendered = RenderBatches(ds.reference, ds.cfg);
