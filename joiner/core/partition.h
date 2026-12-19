@@ -64,6 +64,7 @@ class PartitionCore {
   const Shard& shard() const { return shard_; }
   const Batcher& batcher() const { return batcher_; }
   const Merger& merger() const { return merger_; }
+  const Config& config() const { return cfg_; }
 
  private:
   Config cfg_;

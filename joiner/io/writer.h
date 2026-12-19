@@ -17,6 +17,7 @@
 #include "core/batcher.h"
 #include "core/types.h"
 #include "io/ckpt_store.h"
+#include "io/metrics.h"
 #include "io/object_store.h"
 #include "io/redis_spend.h"
 
@@ -45,9 +46,10 @@ class BatchSink {
 //     after_ckpt_pointer A failed pointer condition means fenced.
 class S3BatchSink : public BatchSink {
  public:
-  // spend may be null (no Redis).
+  // spend and metrics may be null.
   S3BatchSink(ObjectStore* objects, CheckpointStore* checkpoints,
-              SpendApplier* spend, const Config& core);
+              SpendApplier* spend, const Config& core,
+              Metrics* metrics = nullptr);
 
   WriteResult Write(int64_t gen, const Batch& b) override;
 
@@ -57,6 +59,7 @@ class S3BatchSink : public BatchSink {
   ObjectStore* objects_;
   CheckpointStore* checkpoints_;
   SpendApplier* spend_;
+  Metrics* metrics_;
   std::string run_id_;
   std::string output_version_;
   std::string code_version_;

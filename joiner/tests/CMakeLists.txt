@@ -29,6 +29,7 @@ target_link_libraries(core_sim_test PRIVATE sc_core)
 if(SC_WITH_IO)
   sc_add_test(io_unit_test
     aws_test_env.cc
+    io_admin_server_test.cc
     io_basics_test.cc
     io_pipeline_test.cc
     io_spend_test.cc

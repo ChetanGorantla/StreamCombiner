@@ -32,6 +32,12 @@ struct WorkerConfig {
   // Spend updates queued per partition while Redis is unavailable; beyond
   // this the oldest are dropped and counted as redis_spend_gap (5.3).
   size_t redis_pending_cap = 10'000;
+  // Admin gRPC (HANDOFF.md 5.7) and Prometheus /metrics; empty disables.
+  std::string admin_addr = "0.0.0.0:9100";
+  std::string metrics_addr = "0.0.0.0:9101";
+  std::string worker_id;  // default: hostname:pid
+  // Graceful drain: how long partitions may take to reach a boundary.
+  int64_t drain_timeout_ms = 30'000;
 };
 
 absl::StatusOr<WorkerConfig> ParseWorkerConfig(std::string_view json);
