@@ -60,6 +60,9 @@ would need buf.
 
 ## D-004 Core purity check: spec patterns verbatim, plus stricter extras (phase 0)
 
+*Amended in phase 1 by D-014: `time(` is now matched as a call site, not a
+substring.*
+
 **Decision.** `scripts/check_core_purity.sh` matches the five patterns from
 HANDOFF.md 0.2 literally and case-sensitively (`chrono::system_clock`,
 `steady_clock`, `time(`, `rand`, `random_device`). It also bans other clocks,
@@ -139,3 +142,188 @@ library. C++ gRPC service stubs for `Admin` are deferred to the `io` feature
 
 **Exactly-once.** Unaffected. Checkpoint bytes are produced only by the C++ side.
 Go tools (inspect-checkpoint) only read them.
+
+---
+
+## D-009 Snapshot/Delta carry the input counts pending since cover_start (phase 1)
+
+**Decision.** `Snapshot` gains `pending_in_impressions/clicks/heartbeats/
+quarantined` (fields 15-18), and `Delta` gains the same (16-19). They hold the
+input counts accumulated since `cover_start`, i.e. from batches that wrote no
+file.
+
+**Why.** Per HANDOFF.md 4.6, a file's BATCH_SUMMARY counts every input since
+`cover_start`, including skipped empty batches. A checkpoint can land after one
+or more empty batches. Without these counts, a restored shard writes a smaller
+`in_clicks` (etc.) into its next file than the uninterrupted run does: a
+byte-level difference that crash invariance (10.2.2) forbids, and that also
+breaks the reconciliation conservation sum. Mutation test: dropping the
+restore of these fields fails `SimTest.CrashInvariance`.
+
+**Side note on the spec.** HANDOFF.md 4.6 says "an empty batch contains no
+clicks". That isn't quite true: a click that is parked produces its output
+record later, so a batch of only parked clicks is empty. This doesn't affect
+correctness, because the counts are carried forward. It is exactly why these
+fields are needed.
+
+**Alternatives.** (a) Checkpoint only at file-producing boundaries: delays
+checkpoints for arbitrarily long, and the checkpoint position would then
+depend on output. (b) Per-batch input counts instead of since-cover_start:
+reconciliation could no longer prove conservation across skipped files.
+
+**Exactly-once.** Restored. Additive proto change (`buf breaking` passes).
+
+## D-010 Expired parked clicks are emitted in click-offset order (phase 1)
+
+**Decision.** When a click bin expires, every still-parked click whose event
+time falls in that bin is collected, sorted by click offset, and emitted as
+`kUnjoined` in that order. HANDOFF.md 4.5 says to walk the bin's impression
+ids in order and emit each id's clicks in parked order.
+
+**Why.** Live bins keep stale ids (clicks that later joined), but HANDOFF.md
+4.8 rebuilds bins on restore from parked entries only, so restored bins have no
+stale ids. Counterexample: live bin `[X(stale), Y, X]` emits X's click, then
+Y's. Restored bin `[Y, X]` emits Y's, then X's. Same records, different bytes.
+Click offset order depends only on which clicks are parked, which is
+checkpointed state, so live and restored agree. Unit test
+`ShardTest.ExpiryOrderIsClickOffsetOrderDespiteStaleBinEntries` builds this
+exact case, and fails if the sort is removed.
+
+**Alternatives.** Checkpoint the bin contents, stale entries included: larger
+checkpoints, and stale data becomes semantically load-bearing.
+
+**Exactly-once.** Restored (the literal rule breaks crash invariance). The set
+of records and every status are unchanged; only their order within a batch is
+defined differently.
+
+## D-011 TimeBins grows instead of asserting on overflow (phase 1)
+
+**Decision.** The ring starts at the spec's size,
+`ceil((W + L + clamp + 2·bin) / bin)`. If an insert would make the live span
+exceed capacity, it doubles and re-slots the live bins. HANDOFF.md 4.5 calls
+that case a programming error (assert).
+
+**Why.** The assumption behind the assert ("the clamp bounds how far ahead a
+time can be") doesn't hold. Impression bins expire by the *click* watermark,
+and with the merge rule, one record from the other stream is enough to admit
+data across an arbitrary event-time gap. Example: the producer is down for 2 h,
+then resumes. The first post-gap impression is processed before any post-gap
+click moves `click_wm`, so its bin lies about 2 h past the frontier. An assert
+there would crash the worker deterministically on every replay of that data:
+a permanent outage. Growth is deterministic and changes neither which bins
+exist nor their order, so output is unaffected.
+
+**Residual risk.** Memory is about 24 B per bin of span. A record stamped
+years in the past while the watermark is undefined would grow the ring
+accordingly (about 750 MB per year of span at 1 s bins). The spec has no rule
+for far-past timestamps. A symmetric "past clamp" quarantine is an open
+question for the owner, not implemented.
+
+**Exactly-once.** Unaffected (internal storage layout). Availability improves.
+
+## D-012 The T rule's anchor (phase 1)
+
+**Decision.** `batch_first_max_event_time` (HANDOFF.md 4.6) is the value of
+`max_event_time_seen` after the batch's first record is processed. If that is
+still undefined (`INT64_MIN`, no data yet), the anchor latches on the first
+record that makes it defined. A cut happens after the record where
+`max_event_time_seen − anchor ≥ T`.
+
+**Alternatives.** The value *before* the first record: for the very first batch
+that is `INT64_MIN`, so the saturating difference would cut after one record.
+
+**Exactly-once.** Unaffected. The rule is a pure function of the merged record
+sequence (invariant 4).
+
+## D-013 Status names in output files (phase 1)
+
+**Decision.** `BILLABLE`, `NON_BILLABLE_REPEAT`, `UNJOINED`,
+`INVALID_OUTSIDE_WINDOW`, `INVALID_BEFORE_IMPRESSION`, `QUARANTINED_FUTURE_TS`
+(the enum names in upper snake case; HANDOFF.md shows only `BILLABLE` and
+`BATCH_SUMMARY`). Records without an impression (unjoined, quarantined) carry
+the click's `impression_id` and zeros for `campaign_id`, `ad_id`,
+`impression_time_ms`. Every non-billable record has `cost_micros` 0.
+
+**Counting.** Input counts follow kind: quarantined records count under their
+kind and also in `in_quarantined`. A record whose kind doesn't belong on its
+topic (e.g. an impression on `clicks`) is dropped by the shard, counted in a
+metric, and counted in no `in_*` field, since it produces no output.
+
+**Exactly-once.** Unaffected. A fixed, documented encoding.
+
+## D-014 Purity check matches `time(` as a call, not a substring (phase 1, approved by owner)
+
+**Decision.** Invariant 2's `time(` pattern is enforced as a call to a C time
+function: `time`, `mktime`, `ctime`, `gmtime`, `localtime`, `difftime`,
+`timegm`, `timelocal`, `clock`, `clock_gettime`, `gettimeofday` (optionally
+`_r`/`_s`), not preceded by an identifier character, with optional whitespace
+before `(`. The other four patterns stay literal.
+
+**Why.** The literal substring cannot pass the spec itself: HANDOFF.md 4.8
+names the checkpoint fields `max_imp_time`/`max_click_time`, protobuf
+generates `set_max_imp_time(...)`, and HANDOFF.md 2 places
+`checkpoint_codec` in `core/`. The owner chose this option over renaming the
+fields or moving the codec out of the scanned directory. The self-test proves
+the protobuf setters are accepted while `time(nullptr)`, `std::time(`,
+`::time (0)`, `localtime_r(`, `mktime(` and `clock_gettime(` are rejected. It
+is stricter than the literal pattern in one way: `time (0)`, with a space, is
+caught now.
+
+**Exactly-once.** Unaffected. Every real clock call the literal grep would
+catch is still caught.
+
+## D-015 `PartitionCore`: one pure entry point per partition (phase 1)
+
+**Decision.** `core/partition.h` (not in the HANDOFF.md 2 file list) composes
+merger, shard and batcher, and attaches a snapshot to every K-th batch. Its
+interface is what the I/O layer will drive:
+- `Push(record)` buffers a record, and **ignores offsets it already has**, so
+  Kafka redelivery is harmless.
+- `Run(out, max_batches)` processes in merge order until the merge must wait,
+  or until `max_batches` cuts. With `max_batches = 1`, the core stops exactly
+  at the next *natural* boundary. That is how graceful drain (6.5) and the
+  crash tests checkpoint without ever cutting a batch early (invariant 4).
+- `MakeSnapshot()` / `FromSnapshot()`.
+- `MarkEndOfInput(topic)`, for tests only (HANDOFF.md 4.2).
+
+**Exactly-once.** Supports it: the output is a pure function of the two
+per-topic offset sequences, which is what chunking invariance tests.
+
+## D-016 Liveness and frontiers derive from the watermark (phase 1)
+
+**Decision.** A single function, `FirstLiveBin(watermark, horizon)`, decides
+both "is this bin still live?" (impression storage in 4.3 step 4) and "which
+bins expire?" (4.5 eviction), so the two can never disagree. After each
+eviction the frontier moves to at least `FirstLiveBin`, *even if no bins held
+data*. In checkpoints the frontier is stored as the bin start time in ms, and
+`INT64_MIN` means "no frontier yet". All time arithmetic saturates.
+
+**Why.** If frontiers advanced only when a bin was popped, a live shard (whose
+bins may hold stale-only bins) and a restored shard (which has none) would
+pop different bins, and their next snapshots would differ.
+
+**Exactly-once.** Required for restore == live state (10.1). Verified by
+re-encoding every restored snapshot byte for byte in the crash trials.
+
+## D-017 Canonical checkpoint encoding (phase 1)
+
+**Decision.** Snapshots list impressions sorted by id and parked clicks sorted
+by click offset. Restore re-parks in offset order, which is the original park
+order. Abseil hash iteration order is seeded per process, so without sorting,
+the same state would serialize differently in every process.
+
+**Exactly-once.** Strengthened. Equal states give equal checkpoint bytes, which
+lets tests compare live and restored state exactly. Output never depends on
+hash iteration order: no output path iterates a hash map.
+
+## D-018 Sanitizer builds use sanitizer-built dependencies (phase 1)
+
+**Decision.** The `asan`/`asan-linux` presets use overlay triplets
+(`joiner/triplets/*-asan.cmake`), so vcpkg builds abseil, protobuf and gtest
+with the same `-fsanitize=address,undefined` flags. Abseil changes its
+container layout under ASan, and mixing instrumented code with an
+uninstrumented abseil aborts at runtime (seen as "Try enabling sanitizers").
+The `ci` preset (RelWithDebInfo) keeps `assert`s on (`-O2 -g`, no
+`NDEBUG`), and is `make test`'s default.
+
+**Exactly-once.** Unaffected (build configuration).
