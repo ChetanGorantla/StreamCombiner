@@ -1,0 +1,4 @@
+# Generated code: collapse in diffs.
+gen/go/** linguist-generated=true
+# Golden output files must keep exact bytes (LF, no conversion).
+joiner/tests/golden/** -text

@@ -1,0 +1,20 @@
+# Build outputs (CMake presets write to build/<preset>)
+/build/
+/joiner/build/
+vcpkg_installed/
+compile_commands.json
+.cache/
+
+# Go
+/bin/
+*.test
+*.out
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local env overrides
+.env
