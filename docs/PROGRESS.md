@@ -67,3 +67,72 @@ One entry per phase of HANDOFF.md section 11.
   checkpoint objects.
 - The smoke test leaves small objects under `smoke/` in the local bucket.
   `make down` wipes them.
+
+---
+
+## Phase 1: Pure core (2026-12-19)
+
+**Gate:** chunking and crash invariance pass over 200 seeded trials. **Met.**
+
+### Built (`joiner/core/`, 17 files, all pure)
+- `ids.h` (Id128: big-endian bytes, lowercase hex, absl hash), `types.h`,
+  `watermark.h` (saturating time math, `FirstLiveBin`).
+- `time_bins.h/.cc`: ring of reused bin vectors, watermark-derived frontier,
+  grows instead of asserting (D-011, D-016).
+- `merger.h/.cc`: deterministic two-stream merge; ties go to impressions,
+  quarantined records keyed by broker time, waits when either side is empty.
+- `shard.h/.cc`: join state machine per HANDOFF 4.3-4.5. Expired clicks are
+  emitted in click-offset order (D-010).
+- `batcher.h/.cc`: N/T cuts (D-012), empty batches, `cover_start`, pending
+  counts, spend per (UTC day of click, campaign), civil-date formatting.
+- `output_codec.h/.cc`: hand-rolled byte-deterministic JSONL and object keys
+  (D-013).
+- `checkpoint_codec.h/.cc`: canonical full snapshots (D-017), validated
+  restore. Proto gained `pending_in_*` fields (D-009).
+- `partition.h/.cc`: `PartitionCore`, the single entry point for the I/O
+  layer (D-015).
+
+### Tests
+| Suite | What | Result |
+|---|---|---|
+| `core_unit_test` (47 tests) | TimeBins (insert, eviction order, frontier, wraparound + memory reuse, growth); join rules table (every status, plus `d == W`, `d == −S`, `c.time + G == imp_wm` and their off-by-one neighbours); merge (ties, waiting, end of input, quarantine key); shard scenarios; batcher (N, T, empty batches, cover_start, spend across UTC midnight); output golden file (hand-written, all 6 statuses + summary); checkpoint round trip, restore-then-continue == live, pending counts, malformed snapshots, redelivery | 47/47 pass |
+| `core_sim_test` | 20 seeded datasets (~1.5k impressions, ~500 clicks, ~6.5k heartbeats each, with late/very late impressions, duplicate impressions, repeat clicks, duplicate sends, orphan clicks, invalid-window clicks, future timestamps, clicks crossing UTC midnight), 3 batching regimes | |
+| ↳ Chunking invariance | 200 trials, random chunk sizes (1-200), random topic interleaving, random Run() skipping vs. one-record-at-a-time arrival order | **200/200 identical** |
+| ↳ Crash invariance | 200 trials, 1-3 crashes each at random boundaries, snapshot through bytes, fresh core, re-feed from checkpoint offsets; restored snapshot re-encodes byte-identically | **200/200 identical** |
+| ↳ Conservation | clicks in == records out; parked == 0 after flush; per-file status sums; contiguous batch and cover offsets; Σ in_clicks + pending == clicks | pass, 20 datasets |
+| ↳ Billing | ≤ 1 billable per impression and per click id; every billable valid against ground truth, charged the true cpc; every status produced at least once | pass |
+| ↳ Attached checkpoints | every K-th batch's snapshot restores and re-encodes identically; offsets match the batch end | pass |
+| Mutation check | 5 deliberate core bugs, each must fail the suite (see below) | 5/5 caught |
+| ASan + UBSan | full suite, sanitizer-built deps (D-018) | 54/54 pass (incl. 200-trial sim), 0 sanitizer reports |
+
+Timing: the sim suite takes 6 s in the release build and 80 s in Debug, so
+`make test` now defaults to the `ci` preset (optimized, asserts on).
+
+**Mutation check.** Each change was applied, built, run, and reverted:
+M1 expire in bin order (undoes D-010) → caught by the targeted shard unit test
+(the simulated traffic doesn't produce that state; see D-010). M2 pending
+counts not restored (D-009) → crash invariance. M3 merger runs one stream
+ahead → chunking invariance + merger test. M4 open batch cut when Run()
+returns → chunking/crash invariance + batcher tests. M6 billed flag dropped
+from checkpoints → crash invariance.
+
+### Decisions logged
+D-009 to D-018. Two of them fix places where the spec, followed literally,
+breaks crash invariance (D-009 pending counts, D-010 expiry order). One
+resolves a conflict between invariant 2's grep and the spec's own proto field
+names, with the owner's approval (D-014).
+
+### Known gaps and notes for later phases
+- **The dataset generator must send a closing heartbeat (phase 2).** If the
+  terminal heartbeat (HANDOFF 7.1) starts a new batch, it becomes that batch's
+  T anchor. With no later record, the batch holding the final unjoined flush is
+  never cut (correctly, per invariant 4), so those records are never written.
+  The sim adds closing heartbeats 60 s after the terminal ones (requires
+  T < 60 s). The phase-2 generator needs the same, or reconciliation's
+  conservation check fails for the flushed clicks.
+- **Far-past timestamps** (D-011 residual risk): no spec rule. A "past clamp"
+  quarantine is an open question for the owner.
+- `full_snapshot_every_checkpoints` is unused until deltas arrive (phase 5).
+- The `mid_batch` failpoint belongs in the I/O shard loop (phase 2). The core
+  stays failpoint-free.
+- CI still has not run on GitHub (no remote). A `cpp-asan` job was added.
