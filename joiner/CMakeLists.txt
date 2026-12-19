@@ -1,0 +1,49 @@
+cmake_minimum_required(VERSION 3.25)
+
+# The pure core and its tests need only abseil, protobuf, gtest and benchmark.
+# The I/O layer (Kafka, AWS, Redis, gRPC, metrics) is behind a vcpkg manifest
+# feature so the core can be built and tested without those heavy deps.
+# See docs/DECISIONS.md (D-002).
+option(SC_WITH_IO "Build the I/O layer and worker binary" OFF)
+if(SC_WITH_IO)
+  list(APPEND VCPKG_MANIFEST_FEATURES "io")
+endif()
+
+project(streamcombiner_joiner LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(absl CONFIG REQUIRED)
+find_package(protobuf CONFIG REQUIRED)
+find_package(GTest CONFIG REQUIRED)
+
+enable_testing()
+include(GoogleTest)
+
+# Warnings for our own targets only (not generated protobuf code).
+add_library(sc_warnings INTERFACE)
+target_compile_options(sc_warnings INTERFACE -Wall -Wextra -Wpedantic -Werror)
+
+# ---- Protobuf messages (shared with Go via proto/) --------------------------
+set(SC_PROTO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../proto)
+set(SC_PROTO_OUT ${CMAKE_CURRENT_BINARY_DIR}/gen)
+file(MAKE_DIRECTORY ${SC_PROTO_OUT})
+
+add_library(sc_proto STATIC
+  ${SC_PROTO_DIR}/events.proto
+  ${SC_PROTO_DIR}/checkpoint.proto
+  ${SC_PROTO_DIR}/admin.proto
+)
+protobuf_generate(
+  TARGET sc_proto
+  LANGUAGE cpp
+  IMPORT_DIRS ${SC_PROTO_DIR}
+  PROTOC_OUT_DIR ${SC_PROTO_OUT}
+)
+target_include_directories(sc_proto PUBLIC ${SC_PROTO_OUT})
+target_link_libraries(sc_proto PUBLIC protobuf::libprotobuf)
+
+add_subdirectory(tests)
