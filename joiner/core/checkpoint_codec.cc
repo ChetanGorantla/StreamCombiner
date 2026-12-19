@@ -23,6 +23,9 @@ int64_t FrontierToMs(int64_t frontier_bin, int64_t width_ms) {
              : BinStartMs(frontier_bin, width_ms);
 }
 
+// Restore inserts only inside the window, so nothing is ever evicted.
+void NoEviction(int64_t, const std::vector<Id128>&) { assert(false); }
+
 int64_t FrontierFromMs(int64_t ms, int64_t width_ms) {
   return ms == kMinTime ? TimeBins<Id128>::kNoFrontier : BinIndex(ms, width_ms);
 }
@@ -116,9 +119,16 @@ absl::Status CheckpointCodec::DecodeSnapshot(const Snapshot& s, Shard* shard,
   shard->next_offset_ = {s.next_imp_offset(), s.next_click_offset()};
   shard->max_imp_time_ = s.max_imp_time();
   shard->max_click_time_ = s.max_click_time();
-  // Frontiers first, so re-inserting an expired entry is caught.
+  // Frontiers first, so an entry outside the restored window is caught. Both
+  // rings are initialized together, by the first non-quarantined record.
+  if ((s.imp_frontier() == kMinTime) != (s.click_frontier() == kMinTime)) {
+    return absl::InvalidArgumentError("only one frontier is set");
+  }
   shard->imp_bins_.set_frontier_bin(FrontierFromMs(s.imp_frontier(), bw));
   shard->click_bins_.set_frontier_bin(FrontierFromMs(s.click_frontier(), bw));
+  const auto in_window = [bw](const TimeBins<Id128>& bins, int64_t t) {
+    return bins.InWindow(BinIndex(t, bw));
+  };
 
   shard->impressions_.reserve(static_cast<size_t>(s.impressions_size()));
   for (const ImpressionEntry& e : s.impressions()) {
@@ -134,10 +144,11 @@ absl::Status CheckpointCodec::DecodeSnapshot(const Snapshot& s, Shard* shard,
       return absl::InvalidArgumentError(
           absl::StrCat("duplicate impression ", id->Hex()));
     }
-    if (!shard->imp_bins_.Insert(e.event_time_ms(), *id)) {
+    if (!in_window(shard->imp_bins_, e.event_time_ms())) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "impression ", id->Hex(), " is older than the frontier"));
+          "impression ", id->Hex(), " is outside the restored ring"));
     }
+    shard->imp_bins_.Insert(e.event_time_ms(), *id, NoEviction);
   }
 
   // Re-park in click-offset order: the order clicks were originally parked.
@@ -157,10 +168,11 @@ absl::Status CheckpointCodec::DecodeSnapshot(const Snapshot& s, Shard* shard,
     shard->parked_[*imp_id].push_back(
         ParkedClick{*click_id, e->event_time_ms(), e->offset()});
     ++shard->parked_count_;
-    if (!shard->click_bins_.Insert(e->event_time_ms(), *imp_id)) {
+    if (!in_window(shard->click_bins_, e->event_time_ms())) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "parked click ", click_id->Hex(), " is older than the frontier"));
+          "parked click ", click_id->Hex(), " is outside the restored ring"));
     }
+    shard->click_bins_.Insert(e->event_time_ms(), *imp_id, NoEviction);
   }
 
   batcher->batch_seq_ = s.batch_seq();

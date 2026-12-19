@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <utility>
 #include <vector>
 
 #include "core/types.h"
@@ -14,146 +13,122 @@
 
 namespace streamcombiner {
 
-// Initial ring size: ceil((W + L + future_clamp + 2 * bin_width) / bin_width)
-// (HANDOFF.md 4.5).
-size_t InitialBinSlots(const Config& cfg);
+// Ring size: ceil((W + L + future_clamp + 2 * bin_width) / bin_width)
+// (HANDOFF.md 4.5). Fixed for the life of the shard.
+size_t BinRingSlots(const Config& cfg);
 
-// A ring of fixed-width event-time bins, each a std::vector<T> that is
-// clear()ed and reused, so memory stays allocated (DESIGN.md D8). Expired data
-// is dropped one whole bin at a time; there are no scans and no heaps.
+// A fixed-size ring of event-time bins, each a std::vector<T> that is
+// clear()ed and reused (DESIGN.md D8). Memory never depends on the event-time
+// span of the data; a large gap costs only time, at most O(capacity).
 //
-// The live range [oldest_bin, newest_bin] occupies distinct ring slots
-// (slot = bin mod capacity). Every slot outside the live range is empty.
-//
-// `frontier` is the oldest bin that may still accept inserts. It only moves
-// forward. Insert() into a bin older than the frontier returns false.
-//
-// Deviation (docs/DECISIONS.md D-011): HANDOFF.md asserts when an insert would
-// exceed capacity. Here the ring doubles instead, because an event-time gap
-// longer than the ring span (e.g. a producer outage, then resumption) is a
-// legitimate input, and an assert would crash on every replay of that input.
-// Growth never changes which bins exist or their order, only their slots.
+// The ring covers the window [frontier, frontier + capacity) of bin indices;
+// slot = bin mod capacity. The frontier only moves forward:
+//  - Advance(target): evicts every non-empty bin below `target`, oldest first,
+//    then sets frontier = target. If the target is more than one ring-length
+//    ahead it evicts every live bin and jumps, so the cost is O(capacity),
+//    never O(target - frontier).
+//  - Insert() into a bin below the frontier returns false.
+//  - Insert() into a bin at or past frontier + capacity first advances the
+//    frontier so the bin fits (evicting what falls off the back), then
+//    inserts (docs/DECISIONS.md D-019).
+// The frontier is unset until InitFrontier() (the shard calls it with the
+// first non-quarantined record).
 template <typename T>
 class TimeBins {
  public:
   static constexpr int64_t kNoFrontier = std::numeric_limits<int64_t>::min();
 
-  TimeBins(int64_t bin_width_ms, size_t initial_slots)
-      : width_(bin_width_ms), slots_(std::max<size_t>(initial_slots, 1)) {
+  TimeBins(int64_t bin_width_ms, size_t slots)
+      : width_(bin_width_ms), slots_(std::max<size_t>(slots, 1)) {
     assert(bin_width_ms > 0);
   }
 
   int64_t bin_width_ms() const { return width_; }
   size_t capacity() const { return slots_.size(); }
-  bool empty() const { return !has_range_; }
   size_t size() const { return size_; }  // total entries across bins
-
+  bool initialized() const { return frontier_ != kNoFrontier; }
   int64_t frontier_bin() const { return frontier_; }
-  // Restore only: set before re-inserting entries.
-  void set_frontier_bin(int64_t bin) { frontier_ = bin; }
 
-  // Oldest/newest bin of the live range. Precondition: !empty().
-  int64_t oldest_bin() const { return lo_; }
-  int64_t newest_bin() const { return hi_; }
-
-  // End time of the oldest live bin, or kMaxTime when empty (nothing to evict).
-  int64_t OldestEndMs() const {
-    return has_range_ ? BinEndMs(lo_, width_) : kMaxTime;
+  // Sets the frontier so the window ends at `newest_bin`, admitting records
+  // up to one ring-length older. Precondition: !initialized().
+  // The frontier never goes below the lowest bin whose start time is
+  // representable, so it round-trips through checkpoints (stored in ms).
+  void InitFrontier(int64_t newest_bin) {
+    assert(!initialized());
+    frontier_ =
+        std::max(SatAdd(newest_bin, 1 - Cap()), FloorDiv(kMinTime, width_) + 1);
   }
 
-  const std::vector<T>& Oldest() const { return slots_[Slot(lo_)]; }
+  // Restore only: precondition: empty.
+  void set_frontier_bin(int64_t bin) {
+    assert(size_ == 0);
+    frontier_ = bin;
+  }
 
-  // Contents of `bin`, or an empty vector if it is outside the live range.
+  // True if `bin` is inside the current window (insertable without
+  // advancing).
+  bool InWindow(int64_t bin) const {
+    return initialized() && bin >= frontier_ &&
+           static_cast<uint64_t>(bin) - static_cast<uint64_t>(frontier_) <
+               slots_.size();
+  }
+
+  // Contents of `bin`, or an empty vector if it is outside the window.
   const std::vector<T>& Bin(int64_t bin) const {
     static const std::vector<T> kEmpty;
-    if (!has_range_ || bin < lo_ || bin > hi_) return kEmpty;
+    if (!InWindow(bin)) return kEmpty;
     return slots_[Slot(bin)];
   }
 
-  bool Insert(int64_t time_ms, const T& value) {
+  // Inserts `value` at `time_ms`. Returns false (and stores nothing) if the
+  // bin is below the frontier. May first advance the frontier, calling
+  // on_evict(bin, contents) for every non-empty evicted bin.
+  // Precondition: initialized().
+  template <typename F>
+  bool Insert(int64_t time_ms, const T& value, F&& on_evict) {
+    assert(initialized());
     const int64_t bin = BinIndex(time_ms, width_);
     if (bin < frontier_) return false;
-    if (!has_range_) {
-      lo_ = hi_ = bin;
-      has_range_ = true;
-    } else if (bin < lo_) {
-      EnsureSpan(Span(bin, hi_));
-      lo_ = bin;
-    } else if (bin > hi_) {
-      EnsureSpan(Span(lo_, bin));
-      hi_ = bin;
-    }
+    if (!InWindow(bin)) Advance(SatAdd(bin, 1 - Cap()), on_evict);
     slots_[Slot(bin)].push_back(value);
     ++size_;
+    if (size_ == 1 || bin > newest_) newest_ = bin;
     return true;
   }
 
-  // Clears the oldest bin and advances the frontier past it.
-  // Precondition: !empty().
-  void PopOldest() {
-    std::vector<T>& slot = slots_[Slot(lo_)];
-    size_ -= slot.size();
-    slot.clear();  // keeps capacity
-    frontier_ = std::max(frontier_, lo_ + 1);
-    if (lo_ == hi_) {
-      has_range_ = false;
-    } else {
-      ++lo_;
-    }
-  }
-
-  // Calls on_bin(bin, contents) for every live bin older than first_live_bin,
-  // oldest first, popping each. Then moves the frontier to at least
-  // first_live_bin, even if no bins existed, so the frontier is a function of
-  // the watermark alone and not of which bins happened to hold data.
+  // Evicts every bin below `target` (oldest first, non-empty ones reported
+  // to on_evict(bin, contents)) and moves the frontier to `target`. No-op if
+  // target <= frontier (kAllBinsLive always is) or before initialization.
   template <typename F>
-  void EvictBefore(int64_t first_live_bin, F&& on_bin) {
-    if (first_live_bin == kAllBinsLive) return;
-    while (has_range_ && lo_ < first_live_bin) {
-      const std::vector<T>& contents = slots_[Slot(lo_)];
-      if (!contents.empty()) on_bin(lo_, contents);
-      PopOldest();
+  void Advance(int64_t target, F&& on_evict) {
+    if (!initialized() || target <= frontier_) return;
+    if (size_ > 0) {
+      // Live data lies in [frontier, newest]; walk at most one ring-length.
+      const int64_t last = std::min(target - 1, newest_);
+      for (int64_t b = frontier_; b <= last && size_ > 0; ++b) {
+        std::vector<T>& slot = slots_[Slot(b)];
+        if (slot.empty()) continue;
+        on_evict(b, static_cast<const std::vector<T>&>(slot));
+        size_ -= slot.size();
+        slot.clear();  // keeps capacity
+      }
     }
-    frontier_ = std::max(frontier_, first_live_bin);
+    frontier_ = target;  // jump: O(capacity) regardless of distance
   }
 
  private:
-  // Number of bins in [a, b], computed without signed overflow.
-  static uint64_t Span(int64_t a, int64_t b) {
-    return static_cast<uint64_t>(b) - static_cast<uint64_t>(a) + 1;
-  }
+  int64_t Cap() const { return static_cast<int64_t>(slots_.size()); }
 
   size_t Slot(int64_t bin) const {
-    const int64_t cap = static_cast<int64_t>(slots_.size());
-    int64_t m = bin % cap;
-    if (m < 0) m += cap;
+    int64_t m = bin % Cap();
+    if (m < 0) m += Cap();
     return static_cast<size_t>(m);
-  }
-
-  void EnsureSpan(uint64_t span) {
-    if (span <= slots_.size()) return;
-    size_t new_cap = slots_.size();
-    while (new_cap < span) {
-      assert(new_cap <= std::numeric_limits<size_t>::max() / 2);
-      new_cap *= 2;
-    }
-    std::vector<std::vector<T>> grown(new_cap);
-    const int64_t cap = static_cast<int64_t>(new_cap);
-    for (int64_t b = lo_;; ++b) {
-      int64_t m = b % cap;
-      if (m < 0) m += cap;
-      grown[static_cast<size_t>(m)].swap(slots_[Slot(b)]);
-      if (b == hi_) break;
-    }
-    slots_.swap(grown);
   }
 
   int64_t width_;
   std::vector<std::vector<T>> slots_;
-  bool has_range_ = false;
-  int64_t lo_ = 0;
-  int64_t hi_ = 0;
   int64_t frontier_ = kNoFrontier;
+  int64_t newest_ = 0;  // newest non-empty bin; valid when size_ > 0
   size_t size_ = 0;
 };
 

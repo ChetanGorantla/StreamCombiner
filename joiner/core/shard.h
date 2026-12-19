@@ -22,6 +22,7 @@ struct ShardStats {
   int64_t quarantined_dropped = 0;     // quarantined impressions + heartbeats
   int64_t impressions_not_stored = 0;  // bin already expired on arrival
   int64_t mismatched_topic = 0;        // impression on clicks topic or reverse
+  int64_t clicks_below_frontier = 0;   // older than the click ring: unjoined
 };
 
 // The per-partition join state machine (HANDOFF.md 4.1, 4.3-4.5).
@@ -73,6 +74,7 @@ class Shard {
   void ProcessClick(const InRecord& r, std::vector<OutRecord>* out);
   OutRecord Join(const ClickInfo& c, StoredImpression& imp) const;
   OutRecord NoImpression(Status s, const ClickInfo& c) const;
+  void EraseImpressions(const std::vector<Id128>& ids);
   void Evict(std::vector<OutRecord>* out);
   void ExpireClickBin(int64_t bin, const std::vector<Id128>& imp_ids,
                       std::vector<OutRecord>* out);

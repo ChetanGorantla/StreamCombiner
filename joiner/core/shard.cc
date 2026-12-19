@@ -1,7 +1,6 @@
 #include "core/shard.h"
 
 #include <algorithm>
-#include <cassert>
 #include <vector>
 
 namespace streamcombiner {
@@ -9,11 +8,18 @@ namespace streamcombiner {
 Shard::Shard(int32_t partition, const Config& cfg)
     : partition_(partition),
       cfg_(cfg),
-      imp_bins_(cfg.bin_width_ms, InitialBinSlots(cfg)),
-      click_bins_(cfg.bin_width_ms, InitialBinSlots(cfg)) {}
+      imp_bins_(cfg.bin_width_ms, BinRingSlots(cfg)),
+      click_bins_(cfg.bin_width_ms, BinRingSlots(cfg)) {}
 
 void Shard::Process(const MergedRecord& m, std::vector<OutRecord>* out) {
   const InRecord& r = m.rec;
+  if (!m.quarantined && !imp_bins_.initialized()) {
+    // Both rings start with a window ending at the first trustworthy event
+    // time, so no later record can make memory depend on time span (D-019).
+    const int64_t bin = BinIndex(r.event_time_ms, cfg_.bin_width_ms);
+    imp_bins_.InitFrontier(bin);
+    click_bins_.InitFrontier(bin);
+  }
   if (m.quarantined) {
     // Quarantined records never move max times (HANDOFF.md 4.3).
     if (r.kind == Kind::kClick && r.topic == Topic::kClicks) {
@@ -72,14 +78,17 @@ void Shard::ProcessImpression(const InRecord& r, std::vector<OutRecord>* out) {
     parked_.erase(it);
   }
 
-  // Store only if a future click could still be valid.
+  // Store only if a future click could still be valid (step 4) and the bin
+  // is not below the ring's frontier (D-019). Insert may first advance the
+  // ring, evicting the oldest impressions.
   const int64_t bin = BinIndex(r.event_time_ms, cfg_.bin_width_ms);
   if (bin >=
-      FirstLiveBin(click_wm(), cfg_.click_window_ms, cfg_.bin_width_ms)) {
+          FirstLiveBin(click_wm(), cfg_.click_window_ms, cfg_.bin_width_ms) &&
+      imp_bins_.Insert(r.event_time_ms, r.impression_id,
+                       [this](int64_t, const std::vector<Id128>& ids) {
+                         EraseImpressions(ids);
+                       })) {
     impressions_.emplace(r.impression_id, imp);
-    [[maybe_unused]] const bool ok =
-        imp_bins_.Insert(r.event_time_ms, r.impression_id);
-    assert(ok);
   } else {
     ++stats_.impressions_not_stored;
   }
@@ -98,13 +107,21 @@ void Shard::ProcessClick(const InRecord& r, std::vector<OutRecord>* out) {
     out->push_back(NoImpression(Status::kUnjoined, c));
     return;
   }
+  // Park. Insert into the ring first: if that advances it, the clicks it
+  // expires are emitted before this one is parked. A bin below the frontier
+  // is older than the ring holds, so the click is unjoined now (D-019).
+  if (!click_bins_.Insert(
+          r.event_time_ms, r.impression_id,
+          [this, out](int64_t bin, const std::vector<Id128>& imp_ids) {
+            ExpireClickBin(bin, imp_ids, out);
+          })) {
+    ++stats_.clicks_below_frontier;
+    out->push_back(NoImpression(Status::kUnjoined, c));
+    return;
+  }
   parked_[r.impression_id].push_back(
       ParkedClick{r.click_id, r.event_time_ms, r.offset});
   ++parked_count_;
-  // Live by construction: time + G > imp_wm implies the bin has not expired.
-  [[maybe_unused]] const bool ok =
-      click_bins_.Insert(r.event_time_ms, r.impression_id);
-  assert(ok);
 }
 
 OutRecord Shard::Join(const ClickInfo& c, StoredImpression& imp) const {
@@ -138,13 +155,17 @@ OutRecord Shard::NoImpression(Status s, const ClickInfo& c) const {
   return o;  // campaign, ad, cost and impression time stay 0
 }
 
+void Shard::EraseImpressions(const std::vector<Id128>& ids) {
+  for (const Id128& id : ids) impressions_.erase(id);
+}
+
 void Shard::Evict(std::vector<OutRecord>* out) {
   const int64_t bw = cfg_.bin_width_ms;
-  imp_bins_.EvictBefore(FirstLiveBin(click_wm(), cfg_.click_window_ms, bw),
-                        [this](int64_t /*bin*/, const std::vector<Id128>& ids) {
-                          for (const Id128& id : ids) impressions_.erase(id);
-                        });
-  click_bins_.EvictBefore(
+  imp_bins_.Advance(FirstLiveBin(click_wm(), cfg_.click_window_ms, bw),
+                    [this](int64_t, const std::vector<Id128>& ids) {
+                      EraseImpressions(ids);
+                    });
+  click_bins_.Advance(
       FirstLiveBin(imp_wm(), cfg_.grace_ms, bw),
       [this, out](int64_t bin, const std::vector<Id128>& imp_ids) {
         ExpireClickBin(bin, imp_ids, out);
