@@ -71,4 +71,41 @@ target_link_libraries(sc_core
     sc_warnings
 )
 
+# ---- I/O layer and worker (HANDOFF.md section 5) -------------------------------
+if(SC_WITH_IO)
+  find_package(RdKafka CONFIG REQUIRED)
+  find_package(AWSSDK CONFIG REQUIRED COMPONENTS core s3 dynamodb)
+  find_package(spdlog CONFIG REQUIRED)
+  find_package(nlohmann_json CONFIG REQUIRED)
+
+  add_library(sc_io STATIC
+    io/ckpt_store.cc
+    io/config.cc
+    io/envelope.cc
+    io/failpoints.cc
+    io/fencing.cc
+    io/kafka_source.cc
+    io/router.cc
+    io/s3_store.cc
+    io/writer.cc
+  )
+  target_include_directories(sc_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(sc_io
+    PUBLIC
+      sc_core
+      RdKafka::rdkafka++
+      aws-cpp-sdk-core
+      aws-cpp-sdk-s3
+      aws-cpp-sdk-dynamodb
+      spdlog::spdlog
+      absl::synchronization
+    PRIVATE
+      nlohmann_json::nlohmann_json
+      sc_warnings
+  )
+
+  add_executable(streamcombiner-worker app/main.cc)
+  target_link_libraries(streamcombiner-worker PRIVATE sc_io sc_warnings)
+endif()
+
 add_subdirectory(tests)

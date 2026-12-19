@@ -1,0 +1,277 @@
+#include "io/kafka_source.h"
+
+#include <cstdlib>
+#include <optional>
+#include <string_view>
+
+#include "absl/strings/str_cat.h"
+#include "core/partition.h"
+#include "io/envelope.h"
+#include "io/retry.h"
+#include "spdlog/spdlog.h"
+
+namespace streamcombiner::io {
+namespace {
+
+std::optional<Topic> TopicOf(std::string_view name) {
+  if (name == kImpressionsTopic) return Topic::kImpressions;
+  if (name == kClicksTopic) return Topic::kClicks;
+  return std::nullopt;
+}
+
+const char* TopicName(Topic t) {
+  return t == Topic::kImpressions ? kImpressionsTopic : kClicksTopic;
+}
+
+void SetOrDie(RdKafka::Conf* conf, const std::string& k, const std::string& v) {
+  std::string err;
+  if (conf->set(k, v, err) != RdKafka::Conf::CONF_OK) {
+    spdlog::critical("kafka config {}={}: {}", k, v, err);
+    std::exit(2);
+  }
+}
+
+}  // namespace
+
+KafkaSource::KafkaSource(const WorkerConfig& cfg, Router* router,
+                         WriterPool* writer, PartitionTable* table,
+                         CheckpointStore* checkpoints)
+    : cfg_(cfg),
+      router_(router),
+      writer_(writer),
+      table_(table),
+      checkpoints_(checkpoints) {}
+
+KafkaSource::~KafkaSource() = default;
+
+absl::Status KafkaSource::Start() {
+  std::unique_ptr<RdKafka::Conf> conf(
+      RdKafka::Conf::create(RdKafka::Conf::CONF_GLOBAL));
+  SetOrDie(conf.get(), "bootstrap.servers", cfg_.brokers);
+  SetOrDie(conf.get(), "group.id", "streamcombiner-" + cfg_.core.run_id);
+  // HANDOFF.md 5.2 and invariants 6 and 10.
+  SetOrDie(conf.get(), "group.protocol", "classic");
+  SetOrDie(conf.get(), "partition.assignment.strategy", "range");
+  SetOrDie(conf.get(), "enable.auto.commit", "false");
+  SetOrDie(conf.get(), "enable.auto.offset.store", "false");
+  SetOrDie(conf.get(), "auto.offset.reset", "error");
+  SetOrDie(conf.get(), "session.timeout.ms", "10000");
+  SetOrDie(conf.get(), "isolation.level", "read_committed");
+  SetOrDie(conf.get(), "enable.partition.eof", "false");
+  std::string err;
+  if (conf->set("rebalance_cb", static_cast<RdKafka::RebalanceCb*>(this),
+                err) != RdKafka::Conf::CONF_OK) {
+    return absl::InternalError(err);
+  }
+  consumer_.reset(RdKafka::KafkaConsumer::create(conf.get(), err));
+  if (!consumer_) return absl::InternalError("kafka consumer: " + err);
+  const RdKafka::ErrorCode e =
+      consumer_->subscribe({kImpressionsTopic, kClicksTopic});
+  if (e != RdKafka::ERR_NO_ERROR) {
+    return absl::InternalError("subscribe: " + RdKafka::err2str(e));
+  }
+  return absl::OkStatus();
+}
+
+void KafkaSource::rebalance_cb(RdKafka::KafkaConsumer* c,
+                               RdKafka::ErrorCode err,
+                               std::vector<RdKafka::TopicPartition*>& parts) {
+  if (err == RdKafka::ERR__ASSIGN_PARTITIONS) {
+    Assign(c, parts);
+  } else if (err == RdKafka::ERR__REVOKE_PARTITIONS) {
+    RevokeAll(c);
+  } else {
+    spdlog::error("rebalance error: {}", RdKafka::err2str(err));
+    RevokeAll(c);
+  }
+}
+
+void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
+                         const std::vector<RdKafka::TopicPartition*>& parts) {
+  // Range assignment must give both topics the same partition numbers
+  // (invariant 10); anything else means the topics are not co-partitioned.
+  std::set<int32_t> imp, clk;
+  for (const RdKafka::TopicPartition* tp : parts) {
+    (tp->topic() == kImpressionsTopic ? imp : clk).insert(tp->partition());
+  }
+  if (imp != clk) {
+    spdlog::critical(
+        "assignment is not co-partitioned ({} impressions vs {} clicks "
+        "partitions); refusing to run",
+        imp.size(), clk.size());
+    std::exit(3);
+  }
+
+  std::vector<RdKafka::TopicPartition*> assign;
+  for (int32_t p : imp) {
+    const absl::StatusOr<PartitionClaim> claim = RetryTransient(
+        absl::StrCat("claim p", p), [&] { return table_->Claim(p); });
+    if (!claim.ok()) {
+      FailPartition(p, "claim: " + claim.status().ToString());
+      continue;
+    }
+    const absl::StatusOr<std::optional<Snapshot>> snap =
+        RetryTransient(absl::StrCat("load checkpoint p", p),
+                       [&] { return checkpoints_->Load(*claim); });
+    if (!snap.ok()) {
+      FailPartition(p, "checkpoint: " + snap.status().ToString());
+      continue;
+    }
+    std::optional<PartitionCore> core;
+    if (*snap) {
+      absl::StatusOr<PartitionCore> restored =
+          PartitionCore::FromSnapshot(p, cfg_.core, **snap);
+      if (!restored.ok()) {
+        FailPartition(p, "restore: " + restored.status().ToString());
+        continue;
+      }
+      core.emplace(std::move(*restored));
+    } else {
+      core.emplace(p, cfg_.core);
+    }
+    const int64_t next_imp = core->shard().next_offset(Topic::kImpressions);
+    const int64_t next_clk = core->shard().next_offset(Topic::kClicks);
+    writer_->AddPartition(p, claim->generation);
+    router_->AddPartition(p, std::move(*core));
+    owned_.insert(p);
+    failed_.erase(p);
+    assign.push_back(
+        RdKafka::TopicPartition::create(kImpressionsTopic, p, next_imp));
+    assign.push_back(
+        RdKafka::TopicPartition::create(kClicksTopic, p, next_clk));
+    spdlog::info("assigned p{} gen={} batch_seq={} offsets imp={} click={}", p,
+                 claim->generation, claim->batch_seq, next_imp, next_clk);
+  }
+  const RdKafka::ErrorCode e = c->assign(assign);
+  RdKafka::TopicPartition::destroy(assign);
+  if (e != RdKafka::ERR_NO_ERROR) {
+    spdlog::critical("assign: {}", RdKafka::err2str(e));
+    std::exit(4);
+  }
+}
+
+void KafkaSource::RevokeAll(RdKafka::KafkaConsumer* c) {
+  // Drop open batches (never cut early), let completed ones finish writing,
+  // then discard state (HANDOFF.md 5.2).
+  for (int32_t p : owned_) {
+    router_->RemovePartition(p);
+    writer_->DrainAndRemove(p);
+    spdlog::info("revoked p{}", p);
+  }
+  owned_.clear();
+  paused_.clear();
+  c->unassign();
+}
+
+void KafkaSource::FailPartition(int32_t p, const std::string& reason) {
+  // An alert condition, not a crash: the rest of the worker keeps going.
+  spdlog::critical("partition_failed p={} reason={}", p, reason);
+  if (owned_.erase(p) > 0) {
+    router_->RemovePartition(p);
+    writer_->DrainAndRemove(p);
+  }
+  failed_.insert(p);
+  for (Topic t : {Topic::kImpressions, Topic::kClicks}) SetPaused(p, t, true);
+}
+
+void KafkaSource::SetPaused(int32_t p, Topic t, bool paused) {
+  const auto key = std::make_pair(p, TopicIndex(t));
+  if (paused == paused_.contains(key)) return;
+  std::vector<RdKafka::TopicPartition*> tps = {
+      RdKafka::TopicPartition::create(TopicName(t), p)};
+  const RdKafka::ErrorCode e =
+      paused ? consumer_->pause(tps) : consumer_->resume(tps);
+  RdKafka::TopicPartition::destroy(tps);
+  if (e != RdKafka::ERR_NO_ERROR) {
+    spdlog::warn("{} {} p{}: {}", paused ? "pause" : "resume", TopicName(t), p,
+                 RdKafka::err2str(e));
+    return;
+  }
+  if (paused) {
+    paused_.insert(key);
+  } else {
+    paused_.erase(key);
+  }
+}
+
+void KafkaSource::ResumeDrained() {
+  std::vector<std::pair<int32_t, int>> ready;
+  for (const auto& [p, ti] : paused_) {
+    if (failed_.contains(p)) continue;
+    const Topic t = static_cast<Topic>(ti);
+    if (router_->QueueSize(p, t) <= cfg_.input_queue_low_water) {
+      ready.emplace_back(p, ti);
+    }
+  }
+  for (const auto& [p, ti] : ready) SetPaused(p, static_cast<Topic>(ti), false);
+}
+
+void KafkaSource::RequestStop(int32_t p, std::string reason) {
+  absl::MutexLock l(stop_mu_);
+  stop_requests_.emplace_back(p, std::move(reason));
+}
+
+void KafkaSource::HandleStopRequests() {
+  std::vector<std::pair<int32_t, std::string>> reqs;
+  {
+    absl::MutexLock l(stop_mu_);
+    reqs.swap(stop_requests_);
+  }
+  for (const auto& [p, reason] : reqs) FailPartition(p, reason);
+}
+
+void KafkaSource::HandleMessage(RdKafka::Message* m) {
+  switch (m->err()) {
+    case RdKafka::ERR_NO_ERROR:
+      break;
+    case RdKafka::ERR__TIMED_OUT:
+      return;
+    case RdKafka::ERR__AUTO_OFFSET_RESET:
+    case RdKafka::ERR_OFFSET_OUT_OF_RANGE:
+      // The checkpoint's offset is below the log start (retention).
+      FailPartition(m->partition(), absl::StrCat("retention: ", m->errstr()));
+      return;
+    default:
+      spdlog::warn("consume: {}", m->errstr());
+      return;
+  }
+  const std::optional<Topic> topic = TopicOf(m->topic_name());
+  const int32_t p = m->partition();
+  if (!topic || !owned_.contains(p)) return;
+  const RdKafka::MessageTimestamp ts = m->timestamp();
+  if (ts.type != RdKafka::MessageTimestamp::MSG_TIMESTAMP_LOG_APPEND_TIME &&
+      !warned_timestamp_type_) {
+    warned_timestamp_type_ = true;
+    spdlog::error("{} is not using LogAppendTime (HANDOFF.md 3.2)",
+                  m->topic_name());
+  }
+  absl::StatusOr<InRecord> r = DecodeEnvelope(
+      std::string_view(static_cast<const char*>(m->payload()), m->len()),
+      *topic, m->offset(), ts.timestamp);
+  if (!r.ok()) {
+    // Skipped deterministically: the same bytes fail the same way on every
+    // replay (docs/DECISIONS.md D-025).
+    if (decode_errors_++ % 1000 == 0) {
+      spdlog::error("undecodable record {} p{} offset {}: {} ({} so far)",
+                    m->topic_name(), p, m->offset(), r.status().ToString(),
+                    decode_errors_);
+    }
+    return;
+  }
+  if (router_->Enqueue(p, *r) >= cfg_.input_queue_high_water) {
+    SetPaused(p, *topic, true);
+  }
+}
+
+void KafkaSource::Run(const std::atomic<bool>& stop) {
+  while (!stop.load()) {
+    std::unique_ptr<RdKafka::Message> m(consumer_->consume(100));
+    HandleMessage(m.get());
+    HandleStopRequests();
+    ResumeDrained();
+  }
+  spdlog::info("shutting down: closing the consumer");
+  consumer_->close();  // revokes through rebalance_cb
+}
+
+}  // namespace streamcombiner::io

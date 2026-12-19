@@ -24,3 +24,14 @@ target_compile_definitions(core_unit_test PRIVATE
 # Property and simulation tests (HANDOFF.md 10.2).
 sc_add_test(core_sim_test sim_test.cc sim_streams.cc)
 target_link_libraries(core_sim_test PRIVATE sc_core)
+
+# I/O layer tests: no infrastructure, fakes for S3 and DynamoDB.
+if(SC_WITH_IO)
+  sc_add_test(io_unit_test
+    aws_test_env.cc
+    io_basics_test.cc
+    io_pipeline_test.cc
+    sim_streams.cc
+  )
+  target_link_libraries(io_unit_test PRIVATE sc_io)
+endif()
