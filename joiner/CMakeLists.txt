@@ -46,4 +46,23 @@ protobuf_generate(
 target_include_directories(sc_proto PUBLIC ${SC_PROTO_OUT})
 target_link_libraries(sc_proto PUBLIC protobuf::libprotobuf)
 
+# ---- Pure core (HANDOFF.md section 4; invariants 1-2) ---------------------------
+# No I/O, clocks, threads or randomness: enforced by scripts/check_core_purity.sh.
+add_library(sc_core STATIC
+  core/time_bins.cc
+)
+target_include_directories(sc_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(sc_core
+  PUBLIC
+    sc_proto
+    absl::btree
+    absl::flat_hash_map
+    absl::inlined_vector
+    absl::status
+    absl::statusor
+    absl::strings
+  PRIVATE
+    sc_warnings
+)
+
 add_subdirectory(tests)
