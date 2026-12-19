@@ -157,3 +157,62 @@ The owner answered the two open questions from the phase 1 report:
 | `core_sim_test`, 200 trials | 4/4. The datasets now add stale (1–6.9 days old) and ancient (8–400 days old, quarantined) records, a stale first record in half the datasets, and a 2 h producer outage in a fifth of them. Over the 20 datasets: 178 ring slides, 60 full-ring jumps, 12 below-frontier rejections. |
 | Planted bugs | 4/4 caught: jump without evicting; frontier missing from checkpoints; slide without emitting evictions; ring started by a quarantined record (caught only by the new unit test) |
 | ASan + UBSan | 65/65 pass (incl. 200-trial sim), 0 sanitizer reports |
+
+## Phase 2: Kafka, router, writer, S3, dataset generator (2026-12-19)
+
+**Gate met:** `replay_diff` passes with failpoints, on a single worker.
+
+### Built
+- **`joiner/io/`** (I/O adapters; the core stays pure):
+  - `kafka_source`: one consumer group per run. It seeks to the offsets in
+    each partition's checkpoint and never commits offsets to Kafka. It
+    pauses and resumes with high and low water marks. Retention gaps fail
+    the partition, and records that won't decode are skipped (D-025).
+  - `router`: shard threads, each owning a set of partition cores. `Run()`
+    is capped at the writer's free slots, so backpressure stops the core at
+    a batch boundary.
+  - `writer`: one batch at a time per partition, in this order: output PUT
+    with `If-None-Match: *` (on 412, HEAD and compare the ETag with the MD5;
+    a mismatch logs `nondeterminism_detected`), then checkpoint objects,
+    then the DynamoDB pointer (D-022, D-023).
+  - `s3_store`, `ckpt_store`, `fencing` (claims at a fixed generation 1),
+    `failpoints` (5 names, exit 137), `config`, `envelope`.
+- **`joiner/app/main.cc`**: the `streamcombiner-worker` binary.
+- **`generator/`**: dataset mode. Seeded and deterministic; partitions with
+  Kafka's murmur2, so clicks land on their impression's partition. Streams
+  end with the terminal heartbeat and the sentinel (D-021). No future
+  stamps in dataset mode (D-024).
+- **`tools/diff-runs`**: compares two runs' output keys and bytes.
+- **`tests/e2e/replay_diff.sh`** (`make e2e-replay-diff`, CI integration
+  job), described in D-026.
+
+### Tests
+| Check | Result |
+|---|---|
+| `make test` (purity, C++, Go, S3 smoke) | 76/76 C++ tests (adds `io_unit_test`: 11), Go generator tests, S3 smoke: all pass |
+| `io_unit_test` | write order (output, snapshot, manifest, pointer); replay with identical bytes is OK, different bytes are detected and never overwritten; fenced on a generation mismatch; transient retries; failpoint parsing and exit 137; threaded pipeline (2 shard and 2 writer threads, 4 partitions) equals the single-threaded core, including after a restart from a checkpoint |
+| Generator | murmur2 matches Kafka's test vectors; same seed gives the same bytes; clicks on their impression's partition; every topic-partition ends terminal, then sentinel |
+| **`replay_diff`**, 400k impressions, 16 partitions | run A is clean; run B crashed 135 times (after_output_put 19, after_redis 17, mid_batch 6, after_ckpt_data 5, after_ckpt_pointer 3, kill -9 85) and replayed 879 batch writes. **1066 output objects, identical keys and bytes**; 0 nondeterminism, 0 failed partitions. Run B took 15 min. |
+| Planted bug | writer commits the checkpoint before the output file: `replay_diff` fails, naming 7 lost files |
+
+### Found along the way
+- **LocalStack holds an open file per S3 object over 512 KiB** (D-028).
+  Snapshots are about 840 KiB, so after a few runs S3 PUTs failed and the
+  worker retried forever. Fixed in compose (`nofile` 65536).
+- **Harness completion.** A crash after the final checkpoint commits but
+  before its `batch_done` log line left a partition looking unfinished
+  forever. Restoring at the final offsets now also counts (D-026).
+
+### Known gaps
+- No fencing: two live workers on one run could both write. Phase 3 bumps
+  the generation and adds the conditional pointer write that fences.
+- No Redis spend yet. `after_redis` fires where spend will be applied, and
+  `diff-runs` compares output files only.
+- Snapshots only (no deltas). They are about 840 KiB per partition at this
+  traffic.
+- Restarts wait about one session timeout (10 s) to rejoin the group.
+  That dominates run B's time.
+- Workers run natively against the compose stack in the harness, not in
+  containers.
+- CI still has not run on GitHub (no remote). The integration job now
+  depends on the `cpp` job's worker artifact.
