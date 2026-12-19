@@ -1,0 +1,87 @@
+# StreamCombiner developer entry points.
+#   make up && make test     phase-0 gate: infra up, then every test
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+COMPOSE     := docker compose -f deploy/docker-compose.yml
+VCPKG_ROOT  ?= $(HOME)/vcpkg
+PRESET      ?= dev
+S3_ENDPOINT ?= http://localhost:4566
+S3_BUCKET   ?= streamcombiner
+export VCPKG_ROOT
+
+CPP_SOURCES = $(shell find joiner -type f \( -name '*.h' -o -name '*.cc' \) 2>/dev/null)
+
+.PHONY: help up down ps logs build test \
+        cpp-configure cpp-build cpp-test go-build go-test test-smoke \
+        purity proto proto-lint proto-breaking fmt fmt-check clean
+
+help: ## Show targets
+	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-16s %s\n",$$1,$$2}'
+
+# ---- Local infrastructure ---------------------------------------------------
+up: ## Start Kafka, Redis, LocalStack; create topics, bucket, table
+	$(COMPOSE) up -d --wait kafka redis localstack
+	$(COMPOSE) run --rm kafka-init
+
+down: ## Stop infra and delete its volumes
+	$(COMPOSE) --profile init down -v --remove-orphans
+
+ps: ## Show infra containers
+	$(COMPOSE) ps
+
+logs: ## Tail infra logs
+	$(COMPOSE) logs -f --tail=100
+
+# ---- Build and test -----------------------------------------------------------
+build: cpp-build go-build ## Build C++ and Go
+
+test: purity cpp-test go-test test-smoke ## All tests (needs `make up`)
+
+cpp-configure:
+	cd joiner && cmake --preset $(PRESET)
+
+cpp-build: cpp-configure ## Build the C++ joiner
+	cmake --build build/$(PRESET)
+
+cpp-test: cpp-build ## C++ unit, property and simulation tests
+	cd joiner && ctest --preset $(PRESET)
+
+go-build: ## Build all Go packages
+	go build ./...
+
+go-test: ## Go unit tests (infra tests skip themselves)
+	go vet ./...
+	go test ./...
+
+test-smoke: ## Infra smoke tests against `make up` (S3 conditional PUT)
+	SC_S3_ENDPOINT=$(S3_ENDPOINT) SC_S3_BUCKET=$(S3_BUCKET) go test -count=1 -v ./tests/smoke/...
+
+purity: ## joiner/core purity grep (HANDOFF.md invariants 1-2)
+	scripts/check_core_purity.sh --self-test
+	scripts/check_core_purity.sh joiner/core
+
+# ---- Protobuf -------------------------------------------------------------------
+proto: proto-lint ## Lint protos and regenerate Go code
+	buf generate
+
+proto-lint: ## buf lint + format check
+	buf lint
+	buf format --diff --exit-code
+
+proto-breaking: ## buf breaking against AGAINST (default: main)
+	buf breaking --against '.git#branch=$(or $(AGAINST),main)'
+
+# ---- Formatting ---------------------------------------------------------------
+fmt: ## Format C++, Go and protos
+	@[ -z "$(CPP_SOURCES)" ] || clang-format -i $(CPP_SOURCES)
+	gofmt -w $$(git ls-files '*.go' | grep -v '^gen/')
+	buf format -w
+
+fmt-check: ## Fail if anything is unformatted
+	@[ -z "$(CPP_SOURCES)" ] || clang-format --dry-run --Werror $(CPP_SOURCES)
+	@out=$$(gofmt -l $$(git ls-files '*.go' | grep -v '^gen/')); [ -z "$$out" ] || { echo "gofmt needed: $$out"; exit 1; }
+	buf format --diff --exit-code
+
+clean: ## Remove build outputs
+	rm -rf build
