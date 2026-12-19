@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "streamcombiner-joiner",
+  "version-string": "0.1.0",
+  "builtin-baseline": "27c5bb0a5135fc82649f2634cf0488342fd3b058",
+  "dependencies": [
+    "abseil",
+    "protobuf",
+    "gtest",
+    "benchmark"
+  ],
+  "features": {
+    "io": {
+      "description": "I/O adapters and the worker binary: Kafka, S3, DynamoDB, Redis, gRPC admin, metrics, logging.",
+      "dependencies": [
+        "grpc",
+        "librdkafka",
+        {
+          "name": "aws-sdk-cpp",
+          "default-features": false,
+          "features": [
+            "s3",
+            "dynamodb"
+          ]
+        },
+        "redis-plus-plus",
+        "spdlog",
+        {
+          "name": "prometheus-cpp",
+          "default-features": false,
+          "features": [
+            "pull"
+          ]
+        },
+        "nlohmann-json"
+      ]
+    }
+  }
+}
