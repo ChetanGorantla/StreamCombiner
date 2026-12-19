@@ -88,6 +88,31 @@ jobs:
       - name: Unit tests
         run: cd joiner && ctest --preset ci
 
+  # Core tests under ASan + UBSan, with sanitizer-built deps (D-018).
+  cpp-asan:
+    runs-on: ubuntu-24.04
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/../vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/../vcpkg-bincache
+      SC_SIM_TRIALS: "60"
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Bootstrap vcpkg at the manifest baseline
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' joiner/vcpkg.json)"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../vcpkg-bincache
+          key: vcpkg-asan-${{ runner.os }}-${{ hashFiles('joiner/vcpkg.json', 'joiner/triplets/*') }}
+          restore-keys: vcpkg-asan-${{ runner.os }}-
+      - run: cd joiner && cmake --preset asan-linux
+      - run: cmake --build build/asan-linux
+      - run: cd joiner && ctest --preset asan-linux
+
   go:
     runs-on: ubuntu-24.04
     steps:
