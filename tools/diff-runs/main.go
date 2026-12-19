@@ -1,10 +1,9 @@
 // Command diff-runs compares the output of two runs (HANDOFF.md 10.3
-// replay_diff): the same object keys under each run's output prefix, and the
-// same bytes in every object. Exit status 1 if they differ.
+// replay_diff): the same object keys under each run's output prefix, the
+// same bytes in every object, and the same Redis spend (every
+// {run}:spend:{day} hash). Exit status 1 if they differ.
 //
-//	diff-runs --endpoint http://localhost:4566 A B
-//
-// Redis spend comparison arrives with Redis in phase 3.
+//	diff-runs --endpoint http://localhost:4566 --redis localhost:6379 A B
 package main
 
 import (
@@ -14,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"sort"
 	"strings"
@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -29,6 +30,7 @@ func main() {
 		bucket   = flag.String("bucket", "streamcombiner", "bucket")
 		region   = flag.String("region", "us-east-1", "region")
 		version  = flag.String("output-version", "v1", "output version")
+		redisAdr = flag.String("redis", "localhost:6379", "Redis address; empty skips the spend comparison")
 	)
 	flag.Parse()
 	if flag.NArg() != 2 {
@@ -46,6 +48,18 @@ func main() {
 	diffs, n, err := diffRuns(ctx, client, *bucket, a, b, *version)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *redisAdr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: *redisAdr})
+		sd, days, err := diffSpend(ctx, rdb, a, b)
+		rdb.Close()
+		if err != nil {
+			log.Fatal(err)
+		}
+		diffs = append(diffs, sd...)
+		if len(sd) == 0 {
+			fmt.Printf("spend: identical over %d days\n", days)
+		}
 	}
 	for _, d := range diffs {
 		fmt.Println(d)
@@ -101,6 +115,47 @@ func diffRuns(ctx context.Context, c *s3.Client, bucket, a, b, version string) (
 	}
 	sort.Strings(diffs)
 	return diffs, len(common), nil
+}
+
+// diffSpend compares the {run}:spend:{day} hashes of two runs.
+func diffSpend(ctx context.Context, rdb *redis.Client, a, b string) ([]string, int, error) {
+	sa, err := spendHashes(ctx, rdb, a)
+	if err != nil {
+		return nil, 0, err
+	}
+	sb, err := spendHashes(ctx, rdb, b)
+	if err != nil {
+		return nil, 0, err
+	}
+	var diffs []string
+	days := map[string]bool{}
+	for d := range sa {
+		days[d] = true
+	}
+	for d := range sb {
+		days[d] = true
+	}
+	for d := range days {
+		if !maps.Equal(sa[d], sb[d]) {
+			diffs = append(diffs, fmt.Sprintf("spend differs on %s: %s=%v %s=%v", d, a, sa[d], b, sb[d]))
+		}
+	}
+	sort.Strings(diffs)
+	return diffs, len(days), nil
+}
+
+func spendHashes(ctx context.Context, rdb *redis.Client, run string) (map[string]map[string]string, error) {
+	out := map[string]map[string]string{}
+	prefix := run + ":spend:"
+	iter := rdb.Scan(ctx, 0, prefix+"*", 1000).Iterator()
+	for iter.Next(ctx) {
+		h, err := rdb.HGetAll(ctx, iter.Val()).Result()
+		if err != nil {
+			return nil, err
+		}
+		out[strings.TrimPrefix(iter.Val(), prefix)] = h
+	}
+	return out, iter.Err()
 }
 
 // list returns the keys under prefix, relative to it.

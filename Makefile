@@ -16,7 +16,7 @@ CPP_SOURCES = $(shell find joiner -type f \( -name '*.h' -o -name '*.cc' \) 2>/d
 .PHONY: help up down ps logs build test \
         cpp-configure cpp-build cpp-test go-build go-test test-smoke \
         purity proto proto-lint proto-breaking fmt fmt-check clean \
-        e2e-replay-diff
+        e2e e2e-replay-diff e2e-zombie e2e-budget
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-16s %s\n",$$1,$$2}'
@@ -39,6 +39,7 @@ logs: ## Tail infra logs
 build: cpp-build go-build ## Build C++ and Go
 
 test: purity cpp-test go-test test-smoke ## All tests (needs `make up`)
+test: export SC_REDIS_ADDR = localhost:6379 # runs the Redis spend script test
 
 cpp-configure:
 	cd joiner && cmake --preset $(PRESET)
@@ -59,8 +60,16 @@ go-test: ## Go unit tests (infra tests skip themselves)
 test-smoke: ## Infra smoke tests against `make up` (S3 conditional PUT)
 	SC_S3_ENDPOINT=$(S3_ENDPOINT) SC_S3_BUCKET=$(S3_BUCKET) go test -count=1 -v ./tests/smoke/...
 
-e2e-replay-diff: cpp-build ## Phase-2 gate: replay_diff with failpoints (needs `make up`)
+e2e: e2e-replay-diff e2e-zombie e2e-budget ## All e2e scenarios (needs `make up`)
+
+e2e-replay-diff: cpp-build ## replay_diff: 3 workers, failpoints and kill -9 (needs `make up`)
 	tests/e2e/replay_diff.sh
+
+e2e-zombie: cpp-build ## zombie: a frozen worker is fenced (needs `make up`)
+	tests/e2e/zombie.sh
+
+e2e-budget: cpp-build ## budget: live traffic, the ad server stops a campaign (needs `make up`)
+	tests/e2e/budget.sh
 
 purity: ## joiner/core purity grep (HANDOFF.md invariants 1-2)
 	scripts/check_core_purity.sh --self-test

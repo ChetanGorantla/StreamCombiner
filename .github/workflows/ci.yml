@@ -134,8 +134,8 @@ jobs:
       - run: go test ./...
 
   # Against the same docker-compose stack developers use: the S3
-  # conditional-PUT smoke test (HANDOFF.md section 1), then a CI-sized
-  # replay_diff (HANDOFF.md 10.3) with the worker built by the cpp job.
+  # conditional-PUT smoke test (HANDOFF.md section 1), then CI-sized e2e
+  # scenarios (HANDOFF.md 10.3) with the worker built by the cpp job.
   integration:
     runs-on: ubuntu-24.04
     needs: cpp
@@ -157,6 +157,13 @@ jobs:
           MIN_CRASHES: "3"
           TIMEOUT_S: "900"
         run: tests/e2e/replay_diff.sh
+      - name: zombie
+        env:
+          IMPRESSIONS: "1000000"
+          TIMEOUT_S: "600"
+        run: tests/e2e/zombie.sh
+      - name: budget
+        run: tests/e2e/budget.sh
       - if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --tail=200
       - if: always()
