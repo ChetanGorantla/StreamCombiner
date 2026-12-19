@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StreamCombiner</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>StreamCombiner</h1>
+  <span id="run" class="muted"></span>
+  <span id="conn" class="pill">connecting</span>
+  <span id="clock" class="muted num"></span>
+</header>
+
+<section id="stats" class="stats"></section>
+
+<main>
+  <div class="col">
+    <section class="panel">
+      <h2>Partitions</h2>
+      <table id="partitions">
+        <thead><tr>
+          <th>p</th><th>owner</th><th class="num">gen</th><th>state</th>
+          <th class="num">imp offset</th><th class="num">click offset</th>
+          <th class="num">imp lag</th><th class="num">click lag</th>
+          <th class="num">stored</th><th class="num">parked</th><th class="num">batch</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section class="panel">
+      <h2>Workers</h2>
+      <div id="workers"></div>
+    </section>
+  </div>
+
+  <div class="col">
+    <section class="panel">
+      <h2>Spend today vs budget <span class="muted">(UTC)</span></h2>
+      <div id="campaigns"></div>
+      <form id="budget" class="row">
+        <label>Campaign <select name="campaign"></select></label>
+        <label>Budget ($) <input name="dollars" type="number" min="0" step="0.01" required></label>
+        <button>Set budget</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <h2>Generator</h2>
+      <div id="genstats" class="muted"></div>
+      <form id="knobs"></form>
+    </section>
+
+    <section class="panel">
+      <h2>Events</h2>
+      <ol id="events"></ol>
+    </section>
+  </div>
+</main>
+
+<div id="toast" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>
