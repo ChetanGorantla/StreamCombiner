@@ -216,3 +216,62 @@ The owner answered the two open questions from the phase 1 report:
   containers.
 - CI still has not run on GitHub (no remote). The integration job now
   depends on the `cpp` job's worker artifact.
+
+## Phase 3: Ownership and serving (2026-12-19)
+
+**Gate met:** `replay_diff` with 3 workers and kills; `zombie`; budgets stop
+campaigns.
+
+### Built
+- **Fencing** (`joiner/io/fencing`, `kafka_source`, D-029, D-030):
+  - Claims increment the generation (§5.4).
+  - A failed pointer condition, a Redis FENCED reply, or a superseded
+    generation found after librdkafka reports a lost assignment all stop
+    the worker, which exits with status 5.
+- **Redis spend** (`joiner/io/redis_spend`, D-031):
+  - The §5.5 Lua script, loaded with `SCRIPT LOAD`, run with `EVALSHA`, and
+    reloaded on `NOSCRIPT`.
+  - Applied inline while Redis is up, so it lands before the checkpoint
+    commits. Otherwise it goes through an ordered per-partition queue
+    with a cap and `redis_spend_gap` counting.
+  - Output and checkpoints never wait on Redis.
+- **Generator live mode** (`generator/live.go`, D-032): wall-clock traffic,
+  `POST /knobs` (all §7.2 knobs, including `pause_partition` and
+  `future_ts_prob`), `GET /stats`.
+- **Ad server** (`generator/adserver.go`): writes budgets at startup. Every
+  500 ms it pipelines the budget and today's spend and excludes campaigns
+  whose spend reached their budget. Fail-open by default.
+- **`diff-runs`** also compares Redis spend, day by day.
+- **Harness**:
+  - `lib.sh` gains a multi-worker supervisor.
+  - `replay_diff` run B uses 3 workers.
+  - New `zombie.sh` (on a dataset; owner decision D-033) and `budget.sh`.
+  - `make e2e` runs all three, and so does the CI integration job, at
+    CI-sized settings.
+
+### Tests
+| Check | Result |
+|---|---|
+| `make test` | 89/89 C++ tests (`io_unit_test`: 24, 13 new: applier order after an outage, cap and gap, revoke drop, inline and queued FENCED, writer applies spend before the checkpoint, Redis down never blocks output or checkpoints, Redis FENCED stops before the checkpoint, the real Lua script against compose Redis incl. NOSCRIPT recovery), Go tests (live mode: over-budget rule, exclusions, pause hold and release order, knob validation), S3 smoke: all pass |
+| **`replay_diff`**, 400k impressions, 3 workers | run B: 57 crashes (after_output_put 15, after_redis 10, after_ckpt_data 8, mid_batch 7, after_ckpt_pointer 4, kill -9 13), 60 worker lives, generations up to 23, 341 batch writes replayed. **1066 output objects and Redis spend identical**; 0 nondeterminism, 0 failed partitions, 0 fenced exits. 8.5 min. |
+| **`zombie`**, 2M impressions, 3 workers | worker 0 frozen at 8 s for 30 s. On resuming it was fenced (first by Redis, then by the generation check: 24 FENCED lines) and exited 5; the other two never exited. **1885 objects and spend identical** to the clean run. Passed twice. |
+| **`budget`**, live, 2000 impressions/s | campaign 4 excluded at 21.65M spend vs a 20M budget (in-flight clicks overshoot, as expected). 0 impressions for it over 10 s while campaign 1 went 21 460 → 41 600. Served again once its budget was raised. |
+| Planted bug | claims stuck at generation 1: the zombie is never fenced and `zombie.sh` fails |
+
+### Found along the way
+- `cat logs | grep -q` under `set -o pipefail` fails when grep exits early
+  and cat gets SIGPIPE. That made the new multi-log completion check never
+  succeed. Fixed by having grep read the files itself.
+
+### Known gaps
+- No reconciliation yet (`reconcile/check`, phase 4). The zombie check
+  compares against a clean run instead (D-033). A live-traffic zombie
+  should be added when reconciliation exists.
+- `tools/rebuild-spend` (phase 4) is needed to repair a `redis_spend_gap`.
+  Until then a gap is only logged and counted.
+- Workers still run as native processes. The dashboard's kill, freeze and
+  drain controls (phase 4) need containers or a process manager.
+- No admin gRPC or metrics yet (phase 4). Counters are only in the logs.
+- A restarted or rebalanced worker reloads every partition from its last
+  checkpoint (eager rebalance). Correct, but it replays up to K batches per
+  partition on every rebalance.

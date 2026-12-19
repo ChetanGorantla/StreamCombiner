@@ -413,6 +413,8 @@ sentinel in any `in_heartbeats` count.
 
 ## D-022 Phase 2 keeps the checkpoint pointer in DynamoDB with generation 1 (phase 2)
 
+*Superseded in phase 3 by D-029: claims increment the generation.*
+
 **Decision.** Phase 2 ("no fencing yet: the generation is fixed at 1") still
 uses the real partition table for the checkpoint pointer. Claim is
 `SET generation = if_not_exists(generation, 1)`, so it always returns 1, and
@@ -538,3 +540,111 @@ problem to avoid. (c) A newer LocalStack: `latest` requires an auth token
 (D-001).
 
 **Exactly-once.** Unaffected. This is test infrastructure only.
+
+## D-029 Claims, and noticing a lost assignment (phase 3)
+
+**Decision.** Claim is the §5.4 update,
+`SET generation = if_not_exists(generation, 0) + 1`. The only addition is
+for the rebalance callback: when librdkafka reports the assignment as
+*lost* (the group dropped this member, e.g. it was frozen past the session
+timeout), the worker reads each owned partition's generation with a
+strongly consistent `GetItem`. A higher generation is logged as FENCED.
+
+**Why.** A resumed zombie may have nothing left to write, and then no
+conditional write would ever tell it that it was fenced. The read turns "my
+partitions were taken" into the same FENCED outcome. If any of its writes
+reach S3, Redis or DynamoDB first, they are fenced or idempotent as usual
+(invariant 8).
+
+**Exactly-once.** The read only adds a way to stop. Every write stays
+conditional exactly as before.
+
+## D-030 A fenced worker exits with status 5 (phase 3)
+
+**Decision.** Any fence ends the whole worker: a failed pointer condition,
+a Redis FENCED reply (inline or queued), or a superseded generation found
+after a lost assignment (D-029). The poll loop stops and closes the
+consumer. Closing revokes every partition, which drops open batches and
+lets completed ones finish; those writes fail or are idempotent. The
+process then exits with status 5. HANDOFF.md 6.4 allows "stops all
+partitions it believes it owns, which triggers a rebalance or exit", and
+§10.3 `zombie` expects an exit. Restarting is the supervisor's job (the
+harness, or a container restart policy later).
+
+**Alternatives.** Fence a single partition and keep the others. A worker
+that was fenced on one partition was frozen or partitioned away, so its
+other claims are suspect too. Exiting is simpler and leaves nothing behind.
+
+**Exactly-once.** Holds: a stopping worker never writes unconditionally.
+
+## D-031 Redis spend: inline first, then an ordered queue (phase 3)
+
+**Decision.**
+- The writer applies a batch's spend inline when that partition has
+  nothing queued. With Redis up, spend is therefore applied before the
+  batch's checkpoint commits, and a crash can't lose it.
+- If an attempt fails, the update and every later one for that partition
+  queue up in batch_seq order. A background thread applies them oldest
+  first, with backoff, and the writer moves on (invariant 9). The order
+  matters because the script's `applied` key makes any batch at or below
+  it DUPLICATE: applying out of order would silently lose spend.
+- **Cap:** 10 000 queued updates per partition (`redis_pending_cap`). Above
+  that the oldest are dropped and counted as `redis_spend_gap`.
+- **Revoke:** a revoked or failed partition drops its queue, also counted as
+  a gap. The new owner replays only from its checkpoint, so it may never
+  resend those batches. `tools/rebuild-spend` (phase 4) repairs gaps.
+- **Timeouts:** connect 200 ms, socket 500 ms. Calls to the store are
+  serialized, which costs little on one Redis node.
+- **Script loading:** `SCRIPT LOAD` once, then `EVALSHA`; on `NOSCRIPT` it
+  reloads.
+
+**Exactly-once.** Redis spend is not on the correctness path. With Redis
+up, spend is exact: the inline order plus DUPLICATE make replays no-ops, as
+the replay_diff and zombie spend comparisons show. With Redis down, output
+and checkpoints keep flowing, and any shortfall is visible as a gap.
+
+## D-032 Live generator details (phase 3)
+
+- **`pause_partition`** holds the topic-partition's records, heartbeats
+  included, and sends them in order when it is cleared: a stuck producer,
+  not a lossy one. The knob takes `{"topic": …, "partition": …}` or
+  `null`.
+- **`POST /knobs`** merges a partial JSON object into the current knobs
+  (unknown fields rejected). `GET /knobs` and `GET /stats` report them.
+- **`future_ts_prob`** stamps impressions and clicks one year ahead, never
+  heartbeats. It still may not be used in dataset mode (D-024).
+- **Budgets.** At startup, every campaign's `daily_budget_micros` is written
+  to `{run_id}:budget`. A campaign with no budget entry is never excluded.
+- **`--fail-open`** (default true): while Redis is unreachable, every
+  campaign is served. With `--fail-open=false`, none is.
+
+## D-033 The phase-3 zombie check runs on a dataset (owner decision, phase 3)
+
+**Decision.** The owner chose this when asked. HANDOFF.md 10.3 says the
+zombie runs "during live traffic" and passes when "reconciliation is
+clean", but the reconciliation tool is phase 4. Instead, `tests/e2e/zombie.sh`
+runs on a 2M-impression dataset with 3 workers. It freezes worker 0 with
+SIGSTOP, the native-process form of `docker pause` (workers run natively,
+D-026), for 30 s mid-run, then resumes it. It passes when:
+- the zombie logs FENCED and exits 5,
+- the other workers never exit, and
+- output and Redis spend are identical to a clean single-worker run.
+
+Identity with a clean run implies everything reconciliation checks. The
+live-traffic form can be added in phase 4 with `reconcile/check`.
+
+## D-034 Phase-3 harness (phase 3)
+
+- **replay_diff** run B uses 3 workers. Failpoints are at 1% each, plus a
+  `kill -9` of a random worker every 15–25 s (the spec's "every 20 s"). A
+  worker that exits 137 (failpoint) or 5 (fenced) is restarted; any other
+  exit fails the run. `diff-runs` now also compares every
+  `{run}:spend:{day}` hash.
+- **budget** (`tests/e2e/budget.sh`) is the gate's "budgets stop campaigns".
+  It runs 1 worker with the live generator and a 20 000 000-micro budget for
+  campaign 4. Campaign 4 must be excluded once its spend reaches the budget,
+  get no impressions for 10 s while campaign 1 keeps being served, then be
+  served again once its budget is raised in Redis.
+- **`make test`** exports `SC_REDIS_ADDR`, so the Lua script is tested
+  against the compose Redis. Without it, the test is skipped (e.g. in the
+  CI `cpp` job, which has no Redis).
