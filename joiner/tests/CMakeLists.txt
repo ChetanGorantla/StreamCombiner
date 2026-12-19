@@ -9,6 +9,14 @@ target_link_libraries(proto_roundtrip_test PRIVATE sc_proto)
 
 # Core unit tests (HANDOFF.md 10.1).
 sc_add_test(core_unit_test
+  batcher_test.cc
+  checkpoint_codec_test.cc
+  join_rules_test.cc
+  merger_test.cc
+  output_codec_test.cc
+  shard_test.cc
   time_bins_test.cc
 )
 target_link_libraries(core_unit_test PRIVATE sc_core)
+target_compile_definitions(core_unit_test PRIVATE
+  SC_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
