@@ -136,3 +136,24 @@ names, with the owner's approval (D-014).
 - The `mid_batch` failpoint belongs in the I/O shard loop (phase 2). The core
   stays failpoint-free.
 - CI still has not run on GitHub (no remote). A `cpp-asan` job was added.
+
+### Phase 1 follow-up: owner decisions on timestamps and the ring (2026-12-19)
+
+The owner answered the two open questions from the phase 1 report:
+- **Sentinel heartbeat (D-021).** Dataset streams end with the terminal
+  heartbeat, then a sentinel at `terminal + T + 1 s`. HANDOFF.md 7.1 updated.
+  The sim streams now use exactly that instead of a fixed 60 s gap.
+- **Past clamp (D-020).** Records stamped more than 7 days before their
+  broker time are quarantined. `QUARANTINED_FUTURE_TS` is now
+  `QUARANTINED_TIMESTAMP` for both clamps.
+- **Fixed ring (D-019, replaces D-011).** TimeBins never grows. The first
+  non-quarantined record starts both rings, advances jump in O(ring), and an
+  insert past the window slides it. Memory is constant whatever the input
+  timestamps.
+
+| Check | Result |
+|---|---|
+| `core_unit_test` | 58/58 (11 new: ring start, slide, jump across ~31 years, below-frontier rejection, quarantined records don't start the ring, past-clamp boundaries and merge key, malformed ring snapshots) |
+| `core_sim_test`, 200 trials | 4/4. The datasets now add stale (1–6.9 days old) and ancient (8–400 days old, quarantined) records, a stale first record in half the datasets, and a 2 h producer outage in a fifth of them. Over the 20 datasets: 178 ring slides, 60 full-ring jumps, 12 below-frontier rejections. |
+| Planted bugs | 4/4 caught: jump without evicting; frontier missing from checkpoints; slide without emitting evictions; ring started by a quarantined record (caught only by the new unit test) |
+| ASan + UBSan | 65/65 pass (incl. 200-trial sim), 0 sanitizer reports |

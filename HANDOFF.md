@@ -144,7 +144,7 @@ struct ParkedClick { Id128 click_id; int64_t event_time_ms; int64_t offset; };
 
 enum class Status : uint8_t {
   kBillable, kNonBillableRepeat, kUnjoined,
-  kInvalidOutsideWindow, kInvalidBeforeImpression, kQuarantinedFutureTs
+  kInvalidOutsideWindow, kInvalidBeforeImpression, kQuarantinedTimestamp
 };
 
 struct OutRecord {
@@ -165,6 +165,7 @@ struct OutRecord {
 | `grace_ms` (G) | 10,000 | Extra wait before declaring a click unjoined |
 | `skew_tolerance_ms` (S) | 5,000 | Clicks up to S before their impression are valid |
 | `future_clamp_ms` | 60,000 | Quarantine if event_time > broker_time + this |
+| `past_clamp_ms` | 604,800,000 | Quarantine if event_time < broker_time − this (7 days) |
 | `bin_width_ms` | 1,000 | Time-bin width |
 | `batch_max_records` (N) | 5,000 | Input records per batch |
 | `batch_max_event_span_ms` (T) | 2,000 | Event-time span per batch |
@@ -203,12 +204,14 @@ while both buffers non-empty (or end-of-input flag set for the empty one in test
 ```
 If either buffer is empty, **stop and wait**. Never process one stream ahead of the other on the grounds that it has data. This rule makes outcomes a pure function of the two offset sequences. Heartbeats (§7.2) guarantee that idle partitions keep supplying heads.
 
-Quarantine is decided before merging: `quarantined = event_time_ms > broker_time_ms + future_clamp_ms`.
+Quarantine is decided before merging: `quarantined = event_time_ms > broker_time_ms + future_clamp_ms || event_time_ms < broker_time_ms − past_clamp_ms` (saturating).
 
 ### 4.3 Processing a record
 **Common:** after processing, set `next_offset[topic] = offset + 1`.
 
-**Quarantined (any kind):** do not update max times. A quarantined click emits `kQuarantinedFutureTs`. Quarantined impressions and heartbeats are dropped (counted in a metric).
+**Quarantined (any kind):** do not update max times. A quarantined click emits `kQuarantinedTimestamp`. Quarantined impressions and heartbeats are dropped (counted in a metric).
+
+**Ring start:** the first non-quarantined record (any kind) starts both `imp_bins` and `click_bins` (4.5).
 
 **Heartbeat:** `max_<topic>_time = max(max_<topic>_time, event_time)`. No output.
 
@@ -216,7 +219,7 @@ Quarantine is decided before merging: `quarantined = event_time_ms > broker_time
 1. `max_imp_time = max(max_imp_time, i.time)`.
 2. If `i.id` is already in `impressions`, drop the record (metric `dup_impressions`). Stop.
 3. If `parked` contains `i.id`, then for each parked click `c` in insertion order, apply the **join decision** (below) with impression `i`, and remove the parked entry. (Stale ids in `click_bins` are tolerated, see 4.5.)
-4. If `i`'s bin is still live (`bin_end(i.time) + W > click_wm`), insert `i` into `impressions` (with the `billed` flag possibly set in step 3) and append its id to `imp_bins`. Otherwise do not store it: no future click could be valid.
+4. If `i`'s bin is still live (`bin_end(i.time) + W > click_wm`) and not below `imp_bins`' frontier, insert `i` into `impressions` (with the `billed` flag possibly set in step 3) and append its id to `imp_bins`. Otherwise do not store it: no future click could be valid.
 5. Run eviction (4.5).
 
 **Click `c`:**
@@ -225,7 +228,8 @@ Quarantine is decided before merging: `quarantined = event_time_ms > broker_time
    - **Found:** apply the join decision.
    - **Not found:**
      - if `c.time + G <= imp_wm`, emit `kUnjoined` (the impression would already have arrived).
-     - else park it: append to `parked[c.impression_id]` and append the impression id to `click_bins` at `c.time`.
+     - else if `c.time`'s bin is below `click_bins`' frontier, emit `kUnjoined` (too old for the ring).
+     - else park it: append the impression id to `click_bins` at `c.time` (which may first slide the ring, 4.5), then append to `parked[c.impression_id]`.
 3. Run eviction (4.5).
 
 **Join decision (click `c`, impression `i`):**
@@ -242,7 +246,11 @@ Every outcome emits exactly one `OutRecord` per click. **Every consumed click pr
 The same `click_id` delivered twice is handled by the rules above: the second copy hits `billed = true` and becomes `kNonBillableRepeat`. If both copies are parked, they are resolved in insertion order when the impression arrives. If the impression never arrives, both are emitted as `kUnjoined`. This is acceptable because unjoined records are never billed. Do **not** add a click-id set.
 
 ### 4.5 Eviction (`TimeBins`)
-`TimeBins<T>` is a ring of `ceil((W + L + future_clamp + 2·bin_width) / bin_width)` slots, each a `std::vector<T>` that is `clear()`ed and reused (memory stays allocated). It tracks `frontier` (the oldest live bin start). Inserting into a bin older than `frontier` returns `false`. Inserting beyond capacity is a programming error (assert): the clamp bounds how far ahead a time can be.
+`TimeBins<T>` is a ring of exactly `ceil((W + L + future_clamp + 2·bin_width) / bin_width)` slots, each a `std::vector<T>` that is `clear()`ed and reused (memory stays allocated). The ring never grows: memory never depends on the time span of the data, and a large gap costs only time. It tracks `frontier` (the oldest live bin) and holds the window `[frontier, frontier + slots)`.
+- The first non-quarantined record starts the ring with the window ending at that record's bin.
+- Inserting into a bin older than `frontier` returns `false`.
+- Inserting past the window first advances the frontier so the bin fits (evicting what falls off the back, as below), then inserts.
+- Advancing the frontier jumps: evict every non-empty bin below the target, oldest first, then set the frontier to the target. If the target is more than one ring-length ahead, that evicts every live bin. The cost is O(ring size), never O(span).
 
 After every record:
 ```
@@ -475,7 +483,7 @@ A is frozen (`docker pause`) → B claims gen 12 and checkpoints → A resumes �
 
 ### 7.1 Modes
 - **live**: event time = wall clock. Runs indefinitely at a configured rate. The ad server enforces budgets.
-- **dataset**: deterministic given `--seed`. Writes a fixed dataset once (e.g. 5M impressions) with event times starting at `now − 24h`, so they stay below broker timestamps. Ends each partition of each topic with a terminal heartbeat at `last_time + W + 60s`, which flushes everything. Budget enforcement is off in this mode.
+- **dataset**: deterministic given `--seed`. Writes a fixed dataset once (e.g. 5M impressions) with event times starting at `now − 24h`, so they stay below broker timestamps. Ends each partition of each topic with a terminal heartbeat at `last_time + W + 60s`, which flushes everything, followed by a sentinel heartbeat at `terminal + T + 1s`. A record is processed only once the other topic also has one buffered (4.2), and a batch is cut only by N/T, so the sentinel is what lets the terminal heartbeats be processed and the batch holding the flush be cut. The clicks-topic sentinel itself is never processed. Budget enforcement is off in this mode.
 
 ### 7.2 Traffic model and knobs (HTTP JSON API `POST /knobs`)
 | Knob | Default | Effect |
