@@ -33,6 +33,19 @@ make help    # all targets
 The first `make test` builds the C++ dependencies with vcpkg (a few minutes).
 Later builds use vcpkg's binary cache.
 
+### Running the pipeline
+
+```sh
+make e2e-replay-diff   # dataset -> worker run A (clean) and run B (crashes) -> identical output
+```
+
+Or by hand: write a dataset with `go run ./generator --impressions 100000`,
+then run `build/ci/streamcombiner-worker --config worker.json`, where the JSON
+sets at least `run_id` and, for LocalStack, `s3_endpoint` and
+`dynamodb_endpoint` (see `joiner/io/config.h`; `tests/e2e/lib.sh` writes
+one). Failpoints come from `STREAMCOMBINER_FAILPOINTS`, e.g.
+`after_output_put:0.01,after_ckpt_data:0.02`.
+
 | Service    | Host address     | In-network address |
 |------------|------------------|--------------------|
 | Kafka      | `localhost:9092` | `kafka:19092`      |

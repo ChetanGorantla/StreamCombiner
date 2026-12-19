@@ -15,7 +15,8 @@ CPP_SOURCES = $(shell find joiner -type f \( -name '*.h' -o -name '*.cc' \) 2>/d
 
 .PHONY: help up down ps logs build test \
         cpp-configure cpp-build cpp-test go-build go-test test-smoke \
-        purity proto proto-lint proto-breaking fmt fmt-check clean
+        purity proto proto-lint proto-breaking fmt fmt-check clean \
+        e2e-replay-diff
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-16s %s\n",$$1,$$2}'
@@ -57,6 +58,9 @@ go-test: ## Go unit tests (infra tests skip themselves)
 
 test-smoke: ## Infra smoke tests against `make up` (S3 conditional PUT)
 	SC_S3_ENDPOINT=$(S3_ENDPOINT) SC_S3_BUCKET=$(S3_BUCKET) go test -count=1 -v ./tests/smoke/...
+
+e2e-replay-diff: cpp-build ## Phase-2 gate: replay_diff with failpoints (needs `make up`)
+	tests/e2e/replay_diff.sh
 
 purity: ## joiner/core purity grep (HANDOFF.md invariants 1-2)
 	scripts/check_core_purity.sh --self-test
