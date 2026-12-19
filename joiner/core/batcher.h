@@ -56,6 +56,11 @@ struct Batch {
   std::vector<OutRecord> records;  // processing order
   std::vector<SpendEntry> spend;   // billable only; sorted by (day, campaign)
   BatchCounts summary;             // over [cover_start, end)
+  // Clicks consumed but still parked at this cut: their output records come
+  // in later files. Per partition, sum(in_clicks) over files through this one
+  // = sum(output records) through this one + pending_clicks
+  // (docs/DECISIONS.md D-036).
+  int64_t pending_clicks = 0;
   // Present when this boundary is a checkpoint (batch_seq % K == K - 1).
   std::optional<Snapshot> checkpoint;
 
@@ -76,8 +81,10 @@ class Batcher {
   // True when the batch must be cut after the record just added.
   bool ShouldCut() const;
 
-  // Closes the open batch. `next_offsets` are the shard's next offsets.
-  Batch Cut(const std::array<int64_t, kNumTopics>& next_offsets);
+  // Closes the open batch. `next_offsets` are the shard's next offsets and
+  // `parked_clicks` its parked click count.
+  Batch Cut(const std::array<int64_t, kNumTopics>& next_offsets,
+            int64_t parked_clicks);
 
   int64_t batch_seq() const { return batch_seq_; }
   int64_t records_in_batch() const { return records_in_batch_; }

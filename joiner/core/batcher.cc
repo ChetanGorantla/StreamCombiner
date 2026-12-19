@@ -104,7 +104,8 @@ bool Batcher::ShouldCut() const {
   return anchored_ && SatSub(last_max_seen_, anchor_) >= max_span_ms_;
 }
 
-Batch Batcher::Cut(const std::array<int64_t, kNumTopics>& next_offsets) {
+Batch Batcher::Cut(const std::array<int64_t, kNumTopics>& next_offsets,
+                   int64_t parked_clicks) {
   Batch b;
   b.partition = partition_;
   b.batch_seq = batch_seq_;
@@ -112,6 +113,7 @@ Batch Batcher::Cut(const std::array<int64_t, kNumTopics>& next_offsets) {
   b.end_offsets = next_offsets;
   b.cover_start = cover_start_;
   b.summary = pending_;
+  b.pending_clicks = parked_clicks;
   b.records = std::move(records_);
   b.spend.reserve(spend_.size());
   for (const auto& [key, micros] : spend_) {

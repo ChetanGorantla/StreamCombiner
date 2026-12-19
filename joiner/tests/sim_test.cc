@@ -277,6 +277,7 @@ TEST(SimTest, ConservationAndBilling) {
     std::array<int64_t, 2> prev_end = {0, 0};
     std::array<int64_t, 2> prev_batch_end = {0, 0};
     int64_t in_clicks = 0;
+    int64_t out_records = 0;
     int64_t seq = 0;
     for (const Batch& b : batches) {
       EXPECT_EQ(b.batch_seq, seq++);
@@ -287,6 +288,9 @@ TEST(SimTest, ConservationAndBilling) {
       prev_end = b.end_offsets;
       const BatchCounts& c = b.summary;
       in_clicks += c.in_clicks;
+      out_records += static_cast<int64_t>(b.records.size());
+      // Conservation at every file: the clicks not yet output are parked.
+      EXPECT_EQ(in_clicks, out_records + b.pending_clicks);
       EXPECT_EQ(
           c.billable + c.non_billable + c.unjoined + c.invalid + c.quarantined,
           static_cast<int64_t>(b.records.size()));
