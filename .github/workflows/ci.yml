@@ -87,6 +87,11 @@ jobs:
         run: cmake --build build/ci
       - name: Unit tests
         run: cd joiner && ctest --preset ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamcombiner-worker
+          path: build/ci/streamcombiner-worker
+          retention-days: 3
 
   # Core tests under ASan + UBSan, with sanitizer-built deps (D-018).
   cpp-asan:
@@ -128,17 +133,30 @@ jobs:
       - run: go build ./...
       - run: go test ./...
 
-  # The S3 conditional-PUT smoke test (HANDOFF.md section 1) against the
-  # same docker-compose stack developers use.
+  # Against the same docker-compose stack developers use: the S3
+  # conditional-PUT smoke test (HANDOFF.md section 1), then a CI-sized
+  # replay_diff (HANDOFF.md 10.3) with the worker built by the cpp job.
   integration:
     runs-on: ubuntu-24.04
+    needs: cpp
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          name: streamcombiner-worker
+          path: build/ci
+      - run: chmod +x build/ci/streamcombiner-worker
       - run: make up
       - run: make test-smoke
+      - name: replay_diff
+        env:
+          IMPRESSIONS: "40000"
+          MIN_CRASHES: "3"
+          TIMEOUT_S: "900"
+        run: tests/e2e/replay_diff.sh
       - if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --tail=200
       - if: always()

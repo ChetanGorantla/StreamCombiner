@@ -67,6 +67,11 @@ services:
     image: localstack/localstack:4.9.2
     ports:
       - "4566:4566"
+    # In-memory S3 keeps each object over 512 KiB in an open temp file until
+    # the object is deleted. Checkpoint snapshots are that size, so the
+    # default 1024 runs out after a few replay_diff runs (D-028).
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
     environment:
       SERVICES: s3,dynamodb
       AWS_DEFAULT_REGION: us-east-1
