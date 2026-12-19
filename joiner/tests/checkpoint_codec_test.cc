@@ -183,6 +183,14 @@ TEST(CheckpointCodecTest, RejectsMalformedSnapshots) {
   s.set_imp_frontier(s.impressions(0).event_time_ms() + 10'000);  // expired
   EXPECT_FALSE(PartitionCore::FromSnapshot(0, cfg, s).ok());
 
+  s = good;  // newer than the restored ring holds
+  s.mutable_impressions(0)->set_event_time_ms(s.imp_frontier() + 1'000'000'000);
+  EXPECT_FALSE(PartitionCore::FromSnapshot(0, cfg, s).ok());
+
+  s = good;  // rings are initialized together
+  s.set_click_frontier(kMinTime);
+  EXPECT_FALSE(PartitionCore::FromSnapshot(0, cfg, s).ok());
+
   s = good;
   s.set_cover_start_click_offset(s.next_click_offset() + 1);
   EXPECT_FALSE(PartitionCore::FromSnapshot(0, cfg, s).ok());

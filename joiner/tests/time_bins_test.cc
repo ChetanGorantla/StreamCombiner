@@ -10,121 +10,181 @@ namespace streamcombiner {
 namespace {
 
 using Bins = TimeBins<int>;
+using Seen = std::vector<std::pair<int64_t, std::vector<int>>>;
 
-std::vector<std::pair<int64_t, std::vector<int>>> EvictAll(Bins& b,
-                                                           int64_t before) {
-  std::vector<std::pair<int64_t, std::vector<int>>> seen;
-  b.EvictBefore(before, [&](int64_t bin, const std::vector<int>& v) {
-    seen.emplace_back(bin, v);
-  });
+// Records every evicted bin.
+struct Recorder {
+  Seen* seen;
+  void operator()(int64_t bin, const std::vector<int>& v) const {
+    seen->emplace_back(bin, v);
+  }
+};
+
+Seen Advance(Bins& b, int64_t target) {
+  Seen seen;
+  b.Advance(target, Recorder{&seen});
   return seen;
 }
 
-TEST(TimeBinsTest, InitialSlotsFollowsSpec) {
+bool Insert(Bins& b, int64_t t, int v, Seen* seen = nullptr) {
+  Seen ignored;
+  return b.Insert(t, v, Recorder{seen ? seen : &ignored});
+}
+
+// A ring whose window is [frontier, frontier + slots).
+Bins Ring(int64_t frontier, size_t slots) {
+  Bins b(1000, slots);
+  b.InitFrontier(frontier + static_cast<int64_t>(slots) - 1);
+  EXPECT_EQ(b.frontier_bin(), frontier);
+  return b;
+}
+
+TEST(TimeBinsTest, RingSlotsFollowSpec) {
   Config c;  // W=3,600,000 L=5,000 clamp=60,000 width=1,000
-  EXPECT_EQ(InitialBinSlots(c), 3667u);
+  EXPECT_EQ(BinRingSlots(c), 3667u);
   c.bin_width_ms = 7;
   c.click_window_ms = 10;
   c.allowed_lateness_ms = 0;
   c.future_clamp_ms = 0;  // (10 + 14) / 7 = 3.43 -> 4
-  EXPECT_EQ(InitialBinSlots(c), 4u);
+  EXPECT_EQ(BinRingSlots(c), 4u);
+}
+
+TEST(TimeBinsTest, InitFrontierEndsTheWindowAtTheFirstBin) {
+  Bins b(1000, 8);
+  EXPECT_FALSE(b.initialized());
+  b.InitFrontier(100);
+  EXPECT_EQ(b.frontier_bin(), 93);  // window [93, 100]
+  EXPECT_TRUE(b.InWindow(93));
+  EXPECT_TRUE(b.InWindow(100));
+  EXPECT_FALSE(b.InWindow(92));
+  EXPECT_FALSE(b.InWindow(101));
+  EXPECT_FALSE(Insert(b, 92'999, 1));  // one ring-length too old
+  EXPECT_TRUE(Insert(b, 93'000, 2));
+  EXPECT_EQ(b.size(), 1u);
+}
+
+TEST(TimeBinsTest, InitFrontierStaysRepresentableInMs) {
+  Bins b(1000, 8);
+  b.InitFrontier(FloorDiv(kMinTime, 1000));
+  EXPECT_GT(BinStartMs(b.frontier_bin(), 1000), kMinTime);
+  EXPECT_EQ(BinIndex(BinStartMs(b.frontier_bin(), 1000), 1000),
+            b.frontier_bin());
 }
 
 TEST(TimeBinsTest, InsertGroupsByBinIncludingNegativeTimes) {
-  Bins b(1000, 8);
-  EXPECT_TRUE(b.empty());
-  EXPECT_EQ(b.OldestEndMs(), kMaxTime);
-  ASSERT_TRUE(b.Insert(1500, 1));
-  ASSERT_TRUE(b.Insert(1999, 2));
-  ASSERT_TRUE(b.Insert(2000, 3));
-  ASSERT_TRUE(b.Insert(-1, 4));  // floor: bin -1
+  Bins b = Ring(-2, 8);
+  ASSERT_TRUE(Insert(b, 1500, 1));
+  ASSERT_TRUE(Insert(b, 1999, 2));
+  ASSERT_TRUE(Insert(b, 2000, 3));
+  ASSERT_TRUE(Insert(b, -1, 4));  // floor: bin -1
   EXPECT_EQ(b.size(), 4u);
-  EXPECT_EQ(b.oldest_bin(), -1);
-  EXPECT_EQ(b.newest_bin(), 2);
   EXPECT_EQ(b.Bin(1), (std::vector<int>{1, 2}));
   EXPECT_EQ(b.Bin(2), (std::vector<int>{3}));
   EXPECT_EQ(b.Bin(-1), (std::vector<int>{4}));
   EXPECT_TRUE(b.Bin(0).empty());
-  EXPECT_EQ(b.OldestEndMs(), 0);
 }
 
-TEST(TimeBinsTest, EvictsOldestFirstAndSkipsEmptyBins) {
-  Bins b(1000, 8);
-  b.Insert(3100, 30);
-  b.Insert(1100, 10);
-  b.Insert(1200, 11);
-  b.Insert(5000, 50);
-  const auto seen = EvictAll(b, 4);  // bins 1 and 3; 2 is empty
+TEST(TimeBinsTest, AdvanceEvictsOldestFirstAndSkipsEmptyBins) {
+  Bins b = Ring(0, 8);
+  Insert(b, 3100, 30);
+  Insert(b, 1100, 10);
+  Insert(b, 1200, 11);
+  Insert(b, 5000, 50);
+  const Seen seen = Advance(b, 4);  // bins 1 and 3; 0 and 2 are empty
   ASSERT_EQ(seen.size(), 2u);
-  EXPECT_EQ(seen[0].first, 1);
-  EXPECT_EQ(seen[0].second, (std::vector<int>{10, 11}));
-  EXPECT_EQ(seen[1].first, 3);
-  EXPECT_EQ(b.oldest_bin(), 4);  // first unexpired bin (empty slot)
+  EXPECT_EQ(seen[0], (std::pair<int64_t, std::vector<int>>{1, {10, 11}}));
+  EXPECT_EQ(seen[1], (std::pair<int64_t, std::vector<int>>{3, {30}}));
   EXPECT_EQ(b.size(), 1u);
   EXPECT_EQ(b.frontier_bin(), 4);
 }
 
 TEST(TimeBinsTest, FrontierRejectsExpiredBinsAndAdvancesWithoutData) {
-  Bins b(1000, 8);
-  EXPECT_EQ(b.frontier_bin(), Bins::kNoFrontier);
-  EXPECT_TRUE(EvictAll(b, 10).empty());  // empty: frontier still moves
+  Bins b = Ring(0, 8);
+  EXPECT_TRUE(Advance(b, 10).empty());  // empty: frontier still moves
   EXPECT_EQ(b.frontier_bin(), 10);
-  EXPECT_FALSE(b.Insert(9999, 1));  // bin 9 < frontier
-  EXPECT_TRUE(b.Insert(10000, 2));
-  EvictAll(b, kAllBinsLive);  // "nothing expired" never moves it
+  EXPECT_FALSE(Insert(b, 9999, 1));  // bin 9 < frontier
+  EXPECT_TRUE(Insert(b, 10000, 2));
+  Advance(b, kAllBinsLive);  // "nothing expired" never moves it
   EXPECT_EQ(b.frontier_bin(), 10);
-  EvictAll(b, 5);  // never moves backwards
+  Advance(b, 5);  // never moves backwards
   EXPECT_EQ(b.frontier_bin(), 10);
 }
 
-TEST(TimeBinsTest, LateInsertBelowOldestButAboveFrontier) {
+TEST(TimeBinsTest, UninitializedRingIgnoresAdvance) {
   Bins b(1000, 8);
-  EvictAll(b, 2);
-  b.Insert(5000, 5);
-  ASSERT_TRUE(b.Insert(2000, 2));  // extends the live range downward
-  EXPECT_EQ(b.oldest_bin(), 2);
-  const auto seen = EvictAll(b, 6);
+  Advance(b, 10);
+  EXPECT_FALSE(b.initialized());
+}
+
+TEST(TimeBinsTest, LateInsertAboveFrontier) {
+  Bins b = Ring(2, 8);
+  Insert(b, 5000, 5);
+  ASSERT_TRUE(Insert(b, 2000, 2));  // late, but inside the window
+  const Seen seen = Advance(b, 6);
   ASSERT_EQ(seen.size(), 2u);
   EXPECT_EQ(seen[0].first, 2);
   EXPECT_EQ(seen[1].first, 5);
 }
 
 TEST(TimeBinsTest, RingWrapsAroundAndReusesSlotMemory) {
-  Bins b(1000, 4);
-  for (int i = 0; i < 100; ++i) b.Insert(0, i);  // bin 0, slot 0
+  Bins b = Ring(0, 4);
+  for (int i = 0; i < 100; ++i) Insert(b, 0, i);  // bin 0, slot 0
   const int* data_before = b.Bin(0).data();
   const size_t cap_before = b.Bin(0).capacity();
-  EvictAll(b, 1);
+  Advance(b, 1);
   // Many trips around a 4-slot ring with a 3-bin live window.
   for (int64_t bin = 1; bin < 1000; ++bin) {
-    ASSERT_TRUE(b.Insert(bin * 1000, static_cast<int>(bin)));
-    if (bin >= 3) EvictAll(b, bin - 2);
+    ASSERT_TRUE(Insert(b, bin * 1000, static_cast<int>(bin)));
+    if (bin >= 3) Advance(b, bin - 2);
   }
-  EXPECT_EQ(b.capacity(), 4u);  // never grew
+  EXPECT_EQ(b.capacity(), 4u);
   EXPECT_EQ(b.Bin(997), (std::vector<int>{997}));
   EXPECT_EQ(b.Bin(999), (std::vector<int>{999}));
   // Bin 1000 maps to slot 0 again: same allocation, capacity retained.
-  EvictAll(b, 1000);
-  b.Insert(1'000'000, 1);
+  Advance(b, 1000);
+  Insert(b, 1'000'000, 1);
   EXPECT_EQ(b.Bin(1000).data(), data_before);
   EXPECT_GE(b.Bin(1000).capacity(), cap_before);
 }
 
-TEST(TimeBinsTest, GrowsInsteadOfAssertingOnLongGaps) {
-  Bins b(1000, 4);
-  b.Insert(0, 0);
-  b.Insert(1000, 1);
-  ASSERT_TRUE(b.Insert(10'000'000, 2));  // 10,001-bin span
-  EXPECT_GE(b.capacity(), 10'001u);
-  ASSERT_TRUE(b.Insert(-3000, 3));  // and downward
-  EXPECT_EQ(b.Bin(0), (std::vector<int>{0}));
-  EXPECT_EQ(b.Bin(1), (std::vector<int>{1}));
-  EXPECT_EQ(b.Bin(10'000), (std::vector<int>{2}));
-  const auto seen = EvictAll(b, 20'000);
-  ASSERT_EQ(seen.size(), 4u);
-  EXPECT_EQ(seen[0].first, -3);
-  EXPECT_EQ(seen[3].first, 10'000);
-  EXPECT_TRUE(b.empty());
+// D-019: an insert past the window slides the window forward, evicting what
+// falls off the back, oldest first. The ring never grows.
+TEST(TimeBinsTest, InsertPastTheWindowSlidesItAndNeverGrows) {
+  Bins b = Ring(0, 4);  // window [0, 3]
+  Insert(b, 0, 0);
+  Insert(b, 1000, 1);
+  Insert(b, 3000, 3);
+  Seen seen;
+  ASSERT_TRUE(Insert(b, 5000, 5, &seen));  // window becomes [2, 5]
+  EXPECT_EQ(b.frontier_bin(), 2);
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[0].first, 0);
+  EXPECT_EQ(seen[1].first, 1);
+  EXPECT_EQ(b.Bin(3), (std::vector<int>{3}));
+  EXPECT_EQ(b.Bin(5), (std::vector<int>{5}));
+  EXPECT_EQ(b.size(), 2u);
+  EXPECT_EQ(b.capacity(), 4u);
+}
+
+// A jump of any distance costs at most one pass over the ring: every live bin
+// is evicted (in order) and the frontier is set directly.
+TEST(TimeBinsTest, JumpsAcrossHugeGapsInOnePassWithoutGrowing) {
+  Bins b = Ring(0, 4);
+  Insert(b, 0, 0);
+  Insert(b, 2000, 2);
+  Seen seen;
+  const int64_t far = 1'000'000'000'000;  // ~31 years of 1 s bins
+  ASSERT_TRUE(Insert(b, far, 9, &seen));
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[0].first, 0);
+  EXPECT_EQ(seen[1].first, 2);
+  EXPECT_EQ(b.frontier_bin(), far / 1000 - 3);
+  EXPECT_EQ(b.Bin(far / 1000), (std::vector<int>{9}));
+  EXPECT_EQ(b.capacity(), 4u);
+
+  EXPECT_EQ(Advance(b, kMaxTime / 1000).size(), 1u);  // watermark-driven jump
+  EXPECT_EQ(b.size(), 0u);
+  EXPECT_EQ(b.frontier_bin(), kMaxTime / 1000);
 }
 
 TEST(TimeBinsTest, FirstLiveBinMatchesSpecCondition) {

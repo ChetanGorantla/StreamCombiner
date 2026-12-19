@@ -7,7 +7,7 @@
 
 namespace streamcombiner {
 
-size_t InitialBinSlots(const Config& cfg) {
+size_t BinRingSlots(const Config& cfg) {
   const int64_t w = cfg.bin_width_ms;
   const int64_t span =
       SatAdd(SatAdd(SatAdd(cfg.click_window_ms, cfg.allowed_lateness_ms),
