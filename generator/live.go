@@ -82,6 +82,10 @@ type LiveStats struct {
 	Suppressed            int64           `json:"suppressed"` // impressions not served: every campaign excluded
 	Excluded              []int64         `json:"excluded"`
 	Held                  int             `json:"held"` // records held for a paused partition
+	// Records sent stamped 1 year ahead (future_ts_prob), duplicate sends
+	// included: each copy is quarantined.
+	FutureImpressions int64 `json:"future_impressions"`
+	FutureClicks      int64 `json:"future_clicks"`
 }
 
 func NewLive(partitions int, windowMs int64, campaigns []Campaign, k Knobs) (*Live, error) {
@@ -186,11 +190,11 @@ func (g *Live) push(deliveryMs int64, r Record) {
 	g.seq++
 }
 
-func (g *Live) stamp(t int64, k Knobs) int64 {
+func (g *Live) stamp(t int64, k Knobs) (int64, bool) {
 	if k.FutureTsProb > 0 && g.rng.Float64() < k.FutureTsProb {
-		return t + futureTsOffsetMs
+		return t + futureTsOffsetMs, true
 	}
-	return t
+	return t, false
 }
 
 func (g *Live) impression(t int64, k Knobs, excluded map[int64]bool) {
@@ -220,7 +224,8 @@ func (g *Live) impression(t int64, k Knobs, excluded map[int64]bool) {
 	}
 	impID := g.newID()
 	part := partitionFor(impID, g.partitions)
-	v, _ := proto.Marshal(&scpb.Envelope{EventTimeMs: g.stamp(t, k), Payload: &scpb.Envelope_Impression{
+	impTime, impFuture := g.stamp(t, k)
+	v, _ := proto.Marshal(&scpb.Envelope{EventTimeMs: impTime, Payload: &scpb.Envelope_Impression{
 		Impression: &scpb.Impression{ImpressionId: impID, CampaignId: camp.ID,
 			AdId: camp.ID*100 + int64(g.rng.IntN(10)), CpcMicros: camp.CPCMicros}}})
 	delivery := t
@@ -228,7 +233,7 @@ func (g *Live) impression(t int64, k Knobs, excluded map[int64]bool) {
 		delivery += k.LateImpressionDelayMs
 	}
 	g.push(delivery, Record{Topic: topicImpressions, Partition: part, Key: impID, Value: v,
-		EventMs: t, Kind: "impression"})
+		EventMs: t, Kind: "impression", Future: impFuture})
 	clicks := 0
 	if g.rng.Float64() < k.CTR {
 		n := 1
@@ -237,9 +242,11 @@ func (g *Live) impression(t int64, k Knobs, excluded map[int64]bool) {
 		}
 		for i := 0; i < n; i++ {
 			c := t + min(int64(g.rng.ExpFloat64()*k.MeanClickDelayMs), g.windowMs) + k.ClockSkewMs
-			cv, _ := proto.Marshal(&scpb.Envelope{EventTimeMs: g.stamp(c, k), Payload: &scpb.Envelope_Click{
+			clickTime, clickFuture := g.stamp(c, k)
+			cv, _ := proto.Marshal(&scpb.Envelope{EventTimeMs: clickTime, Payload: &scpb.Envelope_Click{
 				Click: &scpb.Click{ClickId: g.newID(), ImpressionId: impID, ImpressionTimeMs: t}}})
-			r := Record{Topic: topicClicks, Partition: part, Key: impID, Value: cv, EventMs: c, Kind: "click"}
+			r := Record{Topic: topicClicks, Partition: part, Key: impID, Value: cv, EventMs: c, Kind: "click",
+				Future: clickFuture}
 			g.push(max(c, t), r)
 			clicks++
 			if g.rng.Float64() < k.DupSendProb {
@@ -274,6 +281,19 @@ func (g *Live) emit(r Record, k Knobs, produce func(Record)) {
 		g.mu.Unlock()
 		return
 	}
+	g.send(r, produce)
+}
+
+func (g *Live) send(r Record, produce func(Record)) {
+	if r.Future {
+		g.mu.Lock()
+		if r.Kind == "impression" {
+			g.stats.FutureImpressions++
+		} else {
+			g.stats.FutureClicks++
+		}
+		g.mu.Unlock()
+	}
 	produce(r)
 }
 
@@ -284,7 +304,7 @@ func (g *Live) release(k Knobs, produce func(Record)) {
 			continue
 		}
 		for _, r := range rs {
-			produce(r)
+			g.send(r, produce)
 		}
 		delete(g.held, tp)
 		g.mu.Lock()

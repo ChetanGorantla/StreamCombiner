@@ -75,4 +75,6 @@ done
 
 check_clean "$WORK"/a.*.log "$WORK"/z.*.log
 diff_runs "$RUN_A" "$RUN_Z"
-log "PASS zombie: worker 0 fenced and exited; outputs and spend identical (logs: $WORK)"
+build_tools "$WORK/bin"
+reconcile_clean "$WORK/bin" "$RUN_Z" "$WORK/reconcile.txt"
+log "PASS zombie: worker 0 fenced and exited; outputs and spend identical, reconciliation clean (logs: $WORK)"

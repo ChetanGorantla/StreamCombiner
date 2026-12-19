@@ -16,7 +16,9 @@ CPP_SOURCES = $(shell find joiner -type f \( -name '*.h' -o -name '*.cc' \) 2>/d
 .PHONY: help up down ps logs build test \
         cpp-configure cpp-build cpp-test go-build go-test test-smoke \
         purity proto proto-lint proto-breaking fmt fmt-check clean \
-        e2e e2e-replay-diff e2e-zombie e2e-budget
+        e2e e2e-replay-diff e2e-zombie e2e-budget e2e-s3-outage e2e-redis-outage \
+        e2e-stuck-partition e2e-future-ts e2e-retention-gap e2e-drain \
+        reconcile
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-16s %s\n",$$1,$$2}'
@@ -28,6 +30,9 @@ up: ## Start Kafka, Redis, LocalStack; create topics, bucket, table
 
 down: ## Stop infra and delete its volumes
 	$(COMPOSE) --profile init down -v --remove-orphans
+
+reconcile: ## Reconcile a run: make reconcile RUN=dev
+	go run ./reconcile/cmd/reconcile --endpoint $(S3_ENDPOINT) --run-id $(or $(RUN),dev)
 
 ps: ## Show infra containers
 	$(COMPOSE) ps
@@ -60,7 +65,8 @@ go-test: ## Go unit tests (infra tests skip themselves)
 test-smoke: ## Infra smoke tests against `make up` (S3 conditional PUT)
 	SC_S3_ENDPOINT=$(S3_ENDPOINT) SC_S3_BUCKET=$(S3_BUCKET) go test -count=1 -v ./tests/smoke/...
 
-e2e: e2e-replay-diff e2e-zombie e2e-budget ## All e2e scenarios (needs `make up`)
+e2e: e2e-replay-diff e2e-zombie e2e-budget e2e-s3-outage e2e-redis-outage \
+     e2e-stuck-partition e2e-future-ts e2e-retention-gap e2e-drain ## All e2e scenarios (needs `make up`)
 
 e2e-replay-diff: cpp-build ## replay_diff: 3 workers, failpoints and kill -9 (needs `make up`)
 	tests/e2e/replay_diff.sh
@@ -70,6 +76,24 @@ e2e-zombie: cpp-build ## zombie: a frozen worker is fenced (needs `make up`)
 
 e2e-budget: cpp-build ## budget: live traffic, the ad server stops a campaign (needs `make up`)
 	tests/e2e/budget.sh
+
+e2e-s3-outage: cpp-build ## s3_outage: LocalStack frozen 60 s (needs `make up`)
+	tests/e2e/s3_outage.sh
+
+e2e-redis-outage: cpp-build ## redis_outage: Redis frozen 60 s, rebuild-spend (needs `make up`)
+	tests/e2e/redis_outage.sh
+
+e2e-stuck-partition: cpp-build ## stuck_partition: impressions p3 paused (needs `make up`)
+	tests/e2e/stuck_partition.sh
+
+e2e-future-ts: cpp-build ## future_ts: events stamped a year ahead (needs `make up`)
+	tests/e2e/future_ts.sh
+
+e2e-retention-gap: cpp-build ## retention_gap: checkpoint below the log start (needs `make up`)
+	tests/e2e/retention_gap.sh
+
+e2e-drain: cpp-build ## drain: rolling drains vs a clean run (needs `make up`)
+	tests/e2e/drain.sh
 
 purity: ## joiner/core purity grep (HANDOFF.md invariants 1-2)
 	scripts/check_core_purity.sh --self-test
