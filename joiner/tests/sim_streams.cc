@@ -10,9 +10,8 @@ namespace streamcombiner::testing {
 
 namespace {
 
-constexpr int64_t kYearMs = 365LL * 86'400'000;
-// Larger than any batch_max_event_span_ms (T) the tests use.
-constexpr int64_t kClosingGapMs = 60'000;
+constexpr int64_t kDayMs = 86'400'000;
+constexpr int64_t kYearMs = 365 * kDayMs;
 
 // Tiny portable helpers over mt19937_64 (std distributions differ between
 // standard libraries; these do not).
@@ -60,9 +59,52 @@ SimStreams GenerateStreams(const SimParams& p) {
     v.push_back(Pending{r, delivery, seq++});
   };
 
+  // Standalone records stamped `age` before their delivery time: an
+  // impression nobody clicks, or a click on an impression never sent.
+  auto push_old = [&](Topic topic, int64_t delivery, int64_t age) {
+    InRecord r;
+    r.topic = topic;
+    r.event_time_ms = delivery - age;
+    if (topic == Topic::kImpressions) {
+      r.kind = Kind::kImpression;
+      r.impression_id = rng.RandomId();
+      r.campaign_id = 1;
+      r.ad_id = 100;
+      r.cpc_micros = 10'000;
+    } else {
+      r.kind = Kind::kClick;
+      r.click_id = rng.RandomId();
+      r.impression_id = rng.RandomId();
+      r.impression_time_ms = r.event_time_ms;
+    }
+    (topic == Topic::kImpressions ? imps : clks)
+        .push_back(Pending{r, delivery, seq++});
+  };
+  if (p.stale_first) {
+    for (Topic topic : {Topic::kImpressions, Topic::kClicks}) {
+      push_old(topic, p.start_time_ms - 1, rng.UniformInt(kDayMs, 6 * kDayMs));
+    }
+  }
+
+  int64_t outage_start = 0;
+  int64_t outage_end = 0;  // heartbeats are not sent in [start, end)
   int64_t t = p.start_time_ms;
   for (int i = 0; i < p.num_impressions; ++i) {
     t += 1 + rng.UniformInt(0, 2 * p.mean_impression_gap_ms);
+    if (p.outage_ms > 0 && i == p.num_impressions / 2) {
+      outage_start = t;
+      t += p.outage_ms;
+      outage_end = t;
+    }
+    for (Topic topic : {Topic::kImpressions, Topic::kClicks}) {
+      if (rng.Bernoulli(p.stale_ts_prob)) {
+        push_old(topic, t,
+                 rng.UniformInt(kDayMs, 6 * kDayMs + kDayMs * 9 / 10));
+      }
+      if (rng.Bernoulli(p.ancient_ts_prob)) {
+        push_old(topic, t, rng.UniformInt(8 * kDayMs, 400 * kDayMs));
+      }
+    }
     InRecord imp;
     imp.topic = Topic::kImpressions;
     imp.kind = Kind::kImpression;
@@ -123,6 +165,7 @@ SimStreams GenerateStreams(const SimParams& p) {
     auto& v = topic == Topic::kImpressions ? imps : clks;
     for (int64_t h = p.start_time_ms; h <= max_event;
          h += p.heartbeat_interval_ms) {
+      if (h >= outage_start && h < outage_end) continue;
       InRecord hb;
       hb.topic = topic;
       hb.kind = Kind::kHeartbeat;
@@ -132,9 +175,9 @@ SimStreams GenerateStreams(const SimParams& p) {
   }
 
   // Terminal heartbeats (HANDOFF.md 7.1) flush every parked click. Then
-  // closing heartbeats kClosingGapMs later: the batch holding that flush is
-  // cut only once event time moves T past its first record, and batches are
-  // never cut at end of input (invariant 4). See docs/PROGRESS.md (phase 1).
+  // sentinels at terminal + T + 1 s: the batch holding that flush is cut only
+  // once event time moves T past its first record, and batches are never cut
+  // at end of input (invariant 4). D-021.
   int64_t last_delivery = 0;
   for (const auto& v : {imps, clks}) {
     for (const Pending& x : v) {
@@ -142,7 +185,7 @@ SimStreams GenerateStreams(const SimParams& p) {
     }
   }
   const int64_t terminal = max_event + p.click_window_ms + 60'000;
-  for (int64_t at : {terminal, terminal + kClosingGapMs}) {
+  for (int64_t at : {terminal, terminal + p.batch_max_event_span_ms + 1'000}) {
     const int64_t delivery = std::max(last_delivery + 1, at);
     for (Topic topic : {Topic::kImpressions, Topic::kClicks}) {
       InRecord hb;

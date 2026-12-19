@@ -29,6 +29,14 @@ struct SimParams {
   double orphan_click_prob = 0.03;          // impression never sent
   double invalid_click_prob = 0.03;         // outside window / before imp
   double future_ts_prob = 0.005;            // stamped a year ahead
+  // Extra standalone records (fresh ids) stamped in the past, per impression:
+  double stale_ts_prob = 0.003;    // 1-6.9 days old: inside the past clamp
+  double ancient_ts_prob = 0.003;  // 8-400 days old: quarantined
+  // The first record of each topic is stale (sets the rings' first window).
+  bool stale_first = false;
+  // Producer outage halfway through: no new impressions or heartbeats for
+  // this long (clicks on earlier impressions still arrive).
+  int64_t outage_ms = 0;
   int64_t mean_click_delay_ms = 5'000;
   int64_t click_skew_jitter_ms = 2'000;
   int64_t max_delivery_delay_ms = 300;
@@ -36,6 +44,7 @@ struct SimParams {
   // Must match the Config used to run the streams.
   int64_t click_window_ms = 600'000;
   int64_t skew_tolerance_ms = 5'000;
+  int64_t batch_max_event_span_ms = 2'000;  // T
 };
 
 struct SimStreams {
@@ -48,8 +57,8 @@ struct SimStreams {
 
 // Deterministic given params.seed. Ends each topic with a terminal heartbeat
 // at last_event_time + W + 60 s, which flushes all parked clicks, then a
-// closing heartbeat 60 s later so the batch holding that flush gets cut
-// (requires T < 60 s).
+// sentinel heartbeat at terminal + T + 1 s so the batch holding that flush
+// gets cut (HANDOFF.md 7.1, D-021).
 SimStreams GenerateStreams(const SimParams& p);
 
 }  // namespace streamcombiner::testing
