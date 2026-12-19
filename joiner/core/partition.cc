@@ -13,8 +13,8 @@ absl::Status ValidateConfig(const Config& cfg) {
   if (cfg.bin_width_ms <= 0 || cfg.click_window_ms < 0 ||
       cfg.allowed_lateness_ms < 0 || cfg.grace_ms < 0 ||
       cfg.skew_tolerance_ms < 0 || cfg.future_clamp_ms < 0 ||
-      cfg.batch_max_records <= 0 || cfg.batch_max_event_span_ms <= 0 ||
-      cfg.checkpoint_every_batches <= 0 ||
+      cfg.past_clamp_ms < 0 || cfg.batch_max_records <= 0 ||
+      cfg.batch_max_event_span_ms <= 0 || cfg.checkpoint_every_batches <= 0 ||
       cfg.full_snapshot_every_checkpoints <= 0 || cfg.num_partitions <= 0) {
     return absl::InvalidArgumentError("invalid core config");
   }
@@ -25,7 +25,7 @@ PartitionCore::PartitionCore(int32_t partition, const Config& cfg)
     : cfg_(cfg),
       shard_(partition, cfg),
       batcher_(partition, cfg),
-      merger_(cfg.future_clamp_ms) {
+      merger_(cfg.future_clamp_ms, cfg.past_clamp_ms) {
   assert(ValidateConfig(cfg).ok());
 }
 

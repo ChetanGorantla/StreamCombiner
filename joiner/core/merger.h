@@ -11,8 +11,10 @@
 
 namespace streamcombiner {
 
-// quarantined = event_time > broker_time + future_clamp (HANDOFF.md 4.2).
-bool IsQuarantined(const InRecord& r, int64_t future_clamp_ms);
+// quarantined = event_time > broker_time + future_clamp
+//            || event_time < broker_time - past_clamp   (HANDOFF.md 4.2, D-020)
+bool IsQuarantined(const InRecord& r, int64_t future_clamp_ms,
+                   int64_t past_clamp_ms);
 
 struct MergedRecord {
   InRecord rec;
@@ -28,7 +30,8 @@ struct MergedRecord {
 // delivery interleaves.
 class Merger {
  public:
-  explicit Merger(int64_t future_clamp_ms) : clamp_(future_clamp_ms) {}
+  Merger(int64_t future_clamp_ms, int64_t past_clamp_ms)
+      : future_clamp_(future_clamp_ms), past_clamp_(past_clamp_ms) {}
 
   // Records of one topic must be pushed in offset order.
   void Push(const InRecord& r);
@@ -44,7 +47,8 @@ class Merger {
   }
   std::optional<MergedRecord> Take(int topic);
 
-  int64_t clamp_;
+  int64_t future_clamp_;
+  int64_t past_clamp_;
   std::array<std::deque<MergedRecord>, kNumTopics> buf_;
   std::array<bool, kNumTopics> eof_ = {false, false};
 };

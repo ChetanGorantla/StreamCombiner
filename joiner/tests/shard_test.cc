@@ -106,7 +106,8 @@ TEST(ShardTest, QuarantinedRecordsNeverMoveWatermarks) {
   EXPECT_EQ(d.shard().impressions_stored(), 0u);
   EXPECT_EQ(d.shard().stats().quarantined_dropped, 2);
   const auto out = d.Feed(Clk(0, Id(10), Id(1), year, /*broker=*/0));
-  EXPECT_EQ(Statuses(out), (std::vector<Status>{Status::kQuarantinedFutureTs}));
+  EXPECT_EQ(Statuses(out),
+            (std::vector<Status>{Status::kQuarantinedTimestamp}));
   EXPECT_EQ(d.shard().max_click_time(), kMinTime);
   EXPECT_EQ(d.shard().next_offset(Topic::kImpressions), 2);
   EXPECT_EQ(d.shard().next_offset(Topic::kClicks), 1);

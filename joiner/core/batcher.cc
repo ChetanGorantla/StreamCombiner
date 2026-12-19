@@ -82,7 +82,7 @@ void Batcher::Add(const MergedRecord& m, const std::vector<OutRecord>& outs,
       case Status::kInvalidBeforeImpression:
         ++pending_.invalid;
         break;
-      case Status::kQuarantinedFutureTs:
+      case Status::kQuarantinedTimestamp:
         ++pending_.quarantined;
         break;
     }

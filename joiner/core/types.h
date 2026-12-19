@@ -16,7 +16,8 @@ struct Config {
   int64_t allowed_lateness_ms = 5'000;      // L: watermark = max_time - L
   int64_t grace_ms = 10'000;                // G
   int64_t skew_tolerance_ms = 5'000;        // S
-  int64_t future_clamp_ms = 60'000;         // quarantine threshold
+  int64_t future_clamp_ms = 60'000;         // quarantine: event > broker + this
+  int64_t past_clamp_ms = 604'800'000;      // quarantine: event < broker - this
   int64_t bin_width_ms = 1'000;             // TimeBins bin width
   int64_t batch_max_records = 5'000;        // N
   int64_t batch_max_event_span_ms = 2'000;  // T
@@ -74,7 +75,7 @@ enum class Status : uint8_t {
   kUnjoined,
   kInvalidOutsideWindow,
   kInvalidBeforeImpression,
-  kQuarantinedFutureTs,
+  kQuarantinedTimestamp,  // event time outside either clamp
 };
 
 struct OutRecord {
