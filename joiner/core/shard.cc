@@ -18,7 +18,7 @@ void Shard::Process(const MergedRecord& m, std::vector<OutRecord>* out) {
     // Quarantined records never move max times (HANDOFF.md 4.3).
     if (r.kind == Kind::kClick && r.topic == Topic::kClicks) {
       out->push_back(NoImpression(
-          Status::kQuarantinedFutureTs,
+          Status::kQuarantinedTimestamp,
           ClickInfo{r.click_id, r.impression_id, r.event_time_ms, r.offset}));
     } else {
       ++stats_.quarantined_dropped;

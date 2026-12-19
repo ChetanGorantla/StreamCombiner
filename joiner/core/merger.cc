@@ -7,13 +7,15 @@
 
 namespace streamcombiner {
 
-bool IsQuarantined(const InRecord& r, int64_t future_clamp_ms) {
-  return r.event_time_ms > SatAdd(r.broker_time_ms, future_clamp_ms);
+bool IsQuarantined(const InRecord& r, int64_t future_clamp_ms,
+                   int64_t past_clamp_ms) {
+  return r.event_time_ms > SatAdd(r.broker_time_ms, future_clamp_ms) ||
+         r.event_time_ms < SatSub(r.broker_time_ms, past_clamp_ms);
 }
 
 void Merger::Push(const InRecord& r) {
   buf_[TopicIndex(r.topic)].push_back(
-      MergedRecord{r, IsQuarantined(r, clamp_)});
+      MergedRecord{r, IsQuarantined(r, future_clamp_, past_clamp_)});
 }
 
 std::optional<MergedRecord> Merger::Take(int topic) {

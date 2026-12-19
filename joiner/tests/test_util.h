@@ -78,7 +78,8 @@ class ShardDriver {
 
   std::vector<OutRecord> Feed(const InRecord& r) {
     std::vector<OutRecord> out;
-    shard_.Process(MergedRecord{r, IsQuarantined(r, cfg_.future_clamp_ms)},
+    shard_.Process(MergedRecord{r, IsQuarantined(r, cfg_.future_clamp_ms,
+                                                 cfg_.past_clamp_ms)},
                    &out);
     return out;
   }

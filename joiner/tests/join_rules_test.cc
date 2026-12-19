@@ -17,6 +17,7 @@ constexpr int64_t kS = 5'000;
 constexpr int64_t kG = 10'000;
 constexpr int64_t kL = 5'000;
 constexpr int64_t kCpc = 250'000;
+constexpr int64_t kPast = 604'800'000;  // past clamp, 7 days
 
 struct Case {
   std::string name;
@@ -88,7 +89,9 @@ INSTANTIATE_TEST_SUITE_P(
         Case{"unjoined_at_c_plus_G_eq_imp_wm", false, 0, kT0 + kG + kL, 0,
              false, Status::kUnjoined},
         Case{"quarantined_future_ts", false, 0, std::nullopt, 60'001, false,
-             Status::kQuarantinedFutureTs}),
+             Status::kQuarantinedTimestamp},
+        Case{"quarantined_past_ts", false, 0, std::nullopt, -kPast - 1, false,
+             Status::kQuarantinedTimestamp}),
     [](const auto& info) { return info.param.name; });
 
 TEST(JoinRulesBoundaryTest, ParkedWhenImpWatermarkOneShort) {
@@ -96,6 +99,13 @@ TEST(JoinRulesBoundaryTest, ParkedWhenImpWatermarkOneShort) {
   d.Feed(Hb(Topic::kImpressions, 0, kT0 + kG + kL - 1));
   EXPECT_TRUE(d.Feed(Clk(0, Id(100), Id(1), kT0)).empty());
   EXPECT_EQ(d.shard().parked_clicks(), 1u);
+}
+
+TEST(JoinRulesBoundaryTest, NotQuarantinedAtExactlyPastClamp) {
+  ShardDriver d;
+  const auto out = d.Feed(Clk(0, Id(100), Id(1), kT0, kT0 + kPast));
+  EXPECT_TRUE(out.empty());  // parked, not quarantined
+  EXPECT_EQ(d.shard().max_click_time(), kT0);
 }
 
 TEST(JoinRulesBoundaryTest, NotQuarantinedAtExactlyClamp) {

@@ -67,8 +67,8 @@ std::string_view StatusName(Status s) {
       return "INVALID_OUTSIDE_WINDOW";
     case Status::kInvalidBeforeImpression:
       return "INVALID_BEFORE_IMPRESSION";
-    case Status::kQuarantinedFutureTs:
-      return "QUARANTINED_FUTURE_TS";
+    case Status::kQuarantinedTimestamp:
+      return "QUARANTINED_TIMESTAMP";
   }
   return "UNKNOWN";
 }

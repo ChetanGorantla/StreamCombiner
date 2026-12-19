@@ -45,7 +45,7 @@ Batch GoldenBatch() {
           1'767'226'300'000, 1'767'225'600'000, 40121),
       Rec(Status::kInvalidBeforeImpression, Id(6), Id(7), 9, 91, 0,
           1'767'225'590'000, 1'767'225'600'000, 40122),
-      Rec(Status::kQuarantinedFutureTs, Id(8), Id(9), 0, 0, 0,
+      Rec(Status::kQuarantinedTimestamp, Id(8), Id(9), 0, 0, 0,
           1'798'761'600'000, 0, 40123),
   };
   b.summary = BatchCounts{150, 6, 47, 1, 1, 1, 1, 2, 1};

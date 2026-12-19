@@ -29,7 +29,7 @@ struct SpendEntry {
 
 // BATCH_SUMMARY counts. Input counts: every merged record counts under its
 // kind (quarantined ones included), and quarantined records of any kind also
-// count in in_quarantined. Status counts: quarantined = kQuarantinedFutureTs
+// count in in_quarantined. Status counts: quarantined = kQuarantinedTimestamp
 // records, invalid = both kInvalid* statuses.
 struct BatchCounts {
   int64_t in_impressions = 0;
