@@ -37,6 +37,13 @@ message Snapshot {
   string schema_version = 12;
   int64 cover_start_imp_offset = 13;
   int64 cover_start_click_offset = 14;
+  // Input counts accumulated since cover_start (inputs of empty batches that
+  // wrote no file). The next file's BATCH_SUMMARY includes them, so a restored
+  // shard needs them to reproduce it byte for byte. See docs/DECISIONS.md D-009.
+  int64 pending_in_impressions = 15;
+  int64 pending_in_clicks = 16;
+  int64 pending_in_heartbeats = 17;
+  int64 pending_in_quarantined = 18;
 }
 
 message Delta {
@@ -56,6 +63,11 @@ message Delta {
   string code_version = 13;
   int64 cover_start_imp_offset = 14;
   int64 cover_start_click_offset = 15;
+  // As in Snapshot (D-009).
+  int64 pending_in_impressions = 16;
+  int64 pending_in_clicks = 17;
+  int64 pending_in_heartbeats = 18;
+  int64 pending_in_quarantined = 19;
 }
 
 message Manifest {

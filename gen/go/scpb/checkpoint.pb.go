@@ -192,8 +192,15 @@ type Snapshot struct {
 	SchemaVersion         string                 `protobuf:"bytes,12,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
 	CoverStartImpOffset   int64                  `protobuf:"varint,13,opt,name=cover_start_imp_offset,json=coverStartImpOffset,proto3" json:"cover_start_imp_offset,omitempty"`
 	CoverStartClickOffset int64                  `protobuf:"varint,14,opt,name=cover_start_click_offset,json=coverStartClickOffset,proto3" json:"cover_start_click_offset,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Input counts accumulated since cover_start (inputs of empty batches that
+	// wrote no file). The next file's BATCH_SUMMARY includes them, so a restored
+	// shard needs them to reproduce it byte for byte. See docs/DECISIONS.md D-009.
+	PendingInImpressions int64 `protobuf:"varint,15,opt,name=pending_in_impressions,json=pendingInImpressions,proto3" json:"pending_in_impressions,omitempty"`
+	PendingInClicks      int64 `protobuf:"varint,16,opt,name=pending_in_clicks,json=pendingInClicks,proto3" json:"pending_in_clicks,omitempty"`
+	PendingInHeartbeats  int64 `protobuf:"varint,17,opt,name=pending_in_heartbeats,json=pendingInHeartbeats,proto3" json:"pending_in_heartbeats,omitempty"`
+	PendingInQuarantined int64 `protobuf:"varint,18,opt,name=pending_in_quarantined,json=pendingInQuarantined,proto3" json:"pending_in_quarantined,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *Snapshot) Reset() {
@@ -324,6 +331,34 @@ func (x *Snapshot) GetCoverStartClickOffset() int64 {
 	return 0
 }
 
+func (x *Snapshot) GetPendingInImpressions() int64 {
+	if x != nil {
+		return x.PendingInImpressions
+	}
+	return 0
+}
+
+func (x *Snapshot) GetPendingInClicks() int64 {
+	if x != nil {
+		return x.PendingInClicks
+	}
+	return 0
+}
+
+func (x *Snapshot) GetPendingInHeartbeats() int64 {
+	if x != nil {
+		return x.PendingInHeartbeats
+	}
+	return 0
+}
+
+func (x *Snapshot) GetPendingInQuarantined() int64 {
+	if x != nil {
+		return x.PendingInQuarantined
+	}
+	return 0
+}
+
 type Delta struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Everything Snapshot has for scalars, plus changes since the previous checkpoint.
@@ -342,8 +377,13 @@ type Delta struct {
 	CodeVersion           string             `protobuf:"bytes,13,opt,name=code_version,json=codeVersion,proto3" json:"code_version,omitempty"`
 	CoverStartImpOffset   int64              `protobuf:"varint,14,opt,name=cover_start_imp_offset,json=coverStartImpOffset,proto3" json:"cover_start_imp_offset,omitempty"`
 	CoverStartClickOffset int64              `protobuf:"varint,15,opt,name=cover_start_click_offset,json=coverStartClickOffset,proto3" json:"cover_start_click_offset,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// As in Snapshot (D-009).
+	PendingInImpressions int64 `protobuf:"varint,16,opt,name=pending_in_impressions,json=pendingInImpressions,proto3" json:"pending_in_impressions,omitempty"`
+	PendingInClicks      int64 `protobuf:"varint,17,opt,name=pending_in_clicks,json=pendingInClicks,proto3" json:"pending_in_clicks,omitempty"`
+	PendingInHeartbeats  int64 `protobuf:"varint,18,opt,name=pending_in_heartbeats,json=pendingInHeartbeats,proto3" json:"pending_in_heartbeats,omitempty"`
+	PendingInQuarantined int64 `protobuf:"varint,19,opt,name=pending_in_quarantined,json=pendingInQuarantined,proto3" json:"pending_in_quarantined,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *Delta) Reset() {
@@ -481,6 +521,34 @@ func (x *Delta) GetCoverStartClickOffset() int64 {
 	return 0
 }
 
+func (x *Delta) GetPendingInImpressions() int64 {
+	if x != nil {
+		return x.PendingInImpressions
+	}
+	return 0
+}
+
+func (x *Delta) GetPendingInClicks() int64 {
+	if x != nil {
+		return x.PendingInClicks
+	}
+	return 0
+}
+
+func (x *Delta) GetPendingInHeartbeats() int64 {
+	if x != nil {
+		return x.PendingInHeartbeats
+	}
+	return 0
+}
+
+func (x *Delta) GetPendingInQuarantined() int64 {
+	if x != nil {
+		return x.PendingInQuarantined
+	}
+	return 0
+}
+
 type Manifest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SnapshotKey   string                 `protobuf:"bytes,1,opt,name=snapshot_key,json=snapshotKey,proto3" json:"snapshot_key,omitempty"`
@@ -559,7 +627,7 @@ const file_checkpoint_proto_rawDesc = "" +
 	"\rimpression_id\x18\x01 \x01(\fR\fimpressionId\x12\x19\n" +
 	"\bclick_id\x18\x02 \x01(\fR\aclickId\x12\"\n" +
 	"\revent_time_ms\x18\x03 \x01(\x03R\veventTimeMs\x12\x16\n" +
-	"\x06offset\x18\x04 \x01(\x03R\x06offset\"\xdb\x04\n" +
+	"\x06offset\x18\x04 \x01(\x03R\x06offset\"\xa7\x06\n" +
 	"\bSnapshot\x12\x1c\n" +
 	"\tpartition\x18\x01 \x01(\x05R\tpartition\x12\x1b\n" +
 	"\tbatch_seq\x18\x02 \x01(\x03R\bbatchSeq\x12&\n" +
@@ -576,7 +644,11 @@ const file_checkpoint_proto_rawDesc = "" +
 	"\fcode_version\x18\v \x01(\tR\vcodeVersion\x12%\n" +
 	"\x0eschema_version\x18\f \x01(\tR\rschemaVersion\x123\n" +
 	"\x16cover_start_imp_offset\x18\r \x01(\x03R\x13coverStartImpOffset\x127\n" +
-	"\x18cover_start_click_offset\x18\x0e \x01(\x03R\x15coverStartClickOffset\"\x92\x05\n" +
+	"\x18cover_start_click_offset\x18\x0e \x01(\x03R\x15coverStartClickOffset\x124\n" +
+	"\x16pending_in_impressions\x18\x0f \x01(\x03R\x14pendingInImpressions\x12*\n" +
+	"\x11pending_in_clicks\x18\x10 \x01(\x03R\x0fpendingInClicks\x122\n" +
+	"\x15pending_in_heartbeats\x18\x11 \x01(\x03R\x13pendingInHeartbeats\x124\n" +
+	"\x16pending_in_quarantined\x18\x12 \x01(\x03R\x14pendingInQuarantined\"\xde\x06\n" +
 	"\x05Delta\x12\x1c\n" +
 	"\tpartition\x18\x01 \x01(\x05R\tpartition\x12\x1b\n" +
 	"\tbatch_seq\x18\x02 \x01(\x03R\bbatchSeq\x12&\n" +
@@ -594,7 +666,11 @@ const file_checkpoint_proto_rawDesc = "" +
 	"\x18parked_removed_click_ids\x18\f \x03(\fR\x15parkedRemovedClickIds\x12!\n" +
 	"\fcode_version\x18\r \x01(\tR\vcodeVersion\x123\n" +
 	"\x16cover_start_imp_offset\x18\x0e \x01(\x03R\x13coverStartImpOffset\x127\n" +
-	"\x18cover_start_click_offset\x18\x0f \x01(\x03R\x15coverStartClickOffset\"i\n" +
+	"\x18cover_start_click_offset\x18\x0f \x01(\x03R\x15coverStartClickOffset\x124\n" +
+	"\x16pending_in_impressions\x18\x10 \x01(\x03R\x14pendingInImpressions\x12*\n" +
+	"\x11pending_in_clicks\x18\x11 \x01(\x03R\x0fpendingInClicks\x122\n" +
+	"\x15pending_in_heartbeats\x18\x12 \x01(\x03R\x13pendingInHeartbeats\x124\n" +
+	"\x16pending_in_quarantined\x18\x13 \x01(\x03R\x14pendingInQuarantined\"i\n" +
 	"\bManifest\x12!\n" +
 	"\fsnapshot_key\x18\x01 \x01(\tR\vsnapshotKey\x12\x1d\n" +
 	"\n" +
