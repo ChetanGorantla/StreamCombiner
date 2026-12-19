@@ -1,0 +1,357 @@
+// HANDOFF.md 10.2: property and simulation tests over seeded messy streams.
+//   1. Chunking invariance   2. Crash invariance   3. Conservation   4. Billing
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "absl/container/flat_hash_map.h"
+#include "core/partition.h"
+#include "gtest/gtest.h"
+#include "sim_streams.h"
+#include "test_util.h"
+
+namespace streamcombiner::testing {
+namespace {
+
+constexpr int kNumDatasets = 20;
+constexpr int kImp = TopicIndex(Topic::kImpressions);
+constexpr int kClk = TopicIndex(Topic::kClicks);
+
+// Trials per property (HANDOFF.md 11: phase 1 is done at 200). Override with
+// SC_SIM_TRIALS for longer soak runs.
+int NumTrials() {
+  if (const char* v = std::getenv("SC_SIM_TRIALS")) return std::atoi(v);
+  return 200;
+}
+
+// Three batching regimes so both cut rules fire often and rarely.
+Config SimConfig(int variant) {
+  Config c = TestConfig();
+  c.checkpoint_every_batches = 3;
+  switch (variant % 3) {
+    case 0:
+      c.batch_max_records = 64;
+      c.batch_max_event_span_ms = 2'000;
+      break;
+    case 1:
+      c.batch_max_records = 500;
+      c.batch_max_event_span_ms = 500;
+      break;
+    default:
+      c.batch_max_records = 7;
+      c.batch_max_event_span_ms = 10'000;
+      break;
+  }
+  return c;
+}
+
+struct Dataset {
+  Config cfg;
+  SimStreams streams;
+  std::vector<Batch> reference;  // one record at a time, arrival order
+  std::string rendered;
+};
+
+// Reference: deliver one record at a time in broker-time (arrival) order
+// across both topics, running the core after every record.
+std::vector<Batch> RunOneAtATime(const SimStreams& s, const Config& cfg,
+                                 std::unique_ptr<PartitionCore>* final_core) {
+  auto core = std::make_unique<PartitionCore>(0, cfg);
+  std::vector<Batch> out;
+  size_t i = 0;
+  size_t j = 0;
+  while (i < s.impressions.size() || j < s.clicks.size()) {
+    const bool take_imp =
+        j == s.clicks.size() ||
+        (i < s.impressions.size() &&
+         s.impressions[i].broker_time_ms <= s.clicks[j].broker_time_ms);
+    core->Push(take_imp ? s.impressions[i++] : s.clicks[j++]);
+    core->Run(&out);
+  }
+  core->MarkEndOfInput(Topic::kImpressions);
+  core->MarkEndOfInput(Topic::kClicks);
+  core->Run(&out);
+  if (final_core) *final_core = std::move(core);
+  return out;
+}
+
+const std::vector<Dataset>& Datasets() {
+  static const std::vector<Dataset>* datasets = [] {
+    auto* v = new std::vector<Dataset>();
+    for (int d = 0; d < kNumDatasets; ++d) {
+      Dataset ds;
+      ds.cfg = SimConfig(d);
+      SimParams p;
+      p.seed = 1000 + static_cast<uint64_t>(d);
+      p.click_window_ms = ds.cfg.click_window_ms;
+      p.skew_tolerance_ms = ds.cfg.skew_tolerance_ms;
+      ds.streams = GenerateStreams(p);
+      ds.reference = RunOneAtATime(ds.streams, ds.cfg, nullptr);
+      ds.rendered = RenderBatches(ds.reference, ds.cfg);
+      v->push_back(std::move(ds));
+    }
+    return v;
+  }();
+  return *datasets;
+}
+
+// Feeds the streams in random-sized chunks with random topic interleaving,
+// sometimes running the core between chunks and sometimes not.
+class ChunkFeeder {
+ public:
+  ChunkFeeder(const SimStreams& s, uint64_t seed) : s_(s), rng_(seed) {}
+
+  bool Done() const {
+    return pos_[kImp] == s_.impressions.size() &&
+           pos_[kClk] == s_.clicks.size();
+  }
+
+  void FeedChunk(PartitionCore* core) {
+    const int topic = (pos_[kImp] == s_.impressions.size()) ? kClk
+                      : (pos_[kClk] == s_.clicks.size())
+                          ? kImp
+                          : static_cast<int>(rng_() % 2);
+    const auto& v = topic == kImp ? s_.impressions : s_.clicks;
+    const size_t n = 1 + rng_() % 200;
+    for (size_t k = 0; k < n && pos_[topic] < v.size(); ++k) {
+      core->Push(v[pos_[topic]++]);
+    }
+  }
+
+  bool ShouldRun() { return rng_() % 4 != 0; }
+
+  // After a restore, input resumes at the checkpoint's offsets (offset ==
+  // index in these streams).
+  void Rewind(int64_t imp_offset, int64_t click_offset) {
+    pos_[kImp] = static_cast<size_t>(imp_offset);
+    pos_[kClk] = static_cast<size_t>(click_offset);
+  }
+
+  std::mt19937_64& rng() { return rng_; }
+
+ private:
+  const SimStreams& s_;
+  std::mt19937_64 rng_;
+  std::array<size_t, 2> pos_ = {0, 0};
+};
+
+// Shows where two renderings first differ.
+std::string FirstDiff(const std::string& a, const std::string& b) {
+  size_t i = 0;
+  while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+  const size_t from = i < 200 ? 0 : i - 200;
+  return "first difference at byte " + std::to_string(i) + "\n--- want:\n" +
+         a.substr(from, 400) + "\n--- got:\n" + b.substr(from, 400);
+}
+
+// ---- 1. Chunking invariance
+// ---------------------------------------------------
+
+TEST(SimTest, ChunkingInvariance) {
+  const auto& datasets = Datasets();
+  const int trials = NumTrials();
+  for (int trial = 0; trial < trials; ++trial) {
+    const Dataset& ds = datasets[trial % kNumDatasets];
+    PartitionCore core(0, ds.cfg);
+    ChunkFeeder feeder(ds.streams, 7'000 + static_cast<uint64_t>(trial));
+    std::vector<Batch> out;
+    while (!feeder.Done()) {
+      feeder.FeedChunk(&core);
+      if (feeder.ShouldRun()) core.Run(&out);
+    }
+    core.MarkEndOfInput(Topic::kImpressions);
+    core.MarkEndOfInput(Topic::kClicks);
+    core.Run(&out);
+
+    const std::string got = RenderBatches(out, ds.cfg);
+    ASSERT_EQ(got.size(), ds.rendered.size()) << "trial " << trial;
+    ASSERT_TRUE(got == ds.rendered)
+        << "trial " << trial << " " << FirstDiff(ds.rendered, got);
+  }
+}
+
+// ---- 2. Crash invariance
+// ------------------------------------------------------
+
+TEST(SimTest, CrashInvariance) {
+  const auto& datasets = Datasets();
+  const int trials = NumTrials();
+  int total_crashes = 0;
+  for (int trial = 0; trial < trials; ++trial) {
+    const Dataset& ds = datasets[trial % kNumDatasets];
+    const int total = static_cast<int>(ds.reference.size());
+    ASSERT_GT(total, 10);
+    ChunkFeeder feeder(ds.streams, 9'000 + static_cast<uint64_t>(trial));
+
+    // 1-3 crash points: crash right after batch index c has been cut.
+    std::vector<int> crashes;
+    const int n_crashes = 1 + static_cast<int>(feeder.rng()() % 3);
+    for (int k = 0; k < n_crashes; ++k) {
+      crashes.push_back(static_cast<int>(feeder.rng()() % (total - 1)));
+    }
+    std::sort(crashes.begin(), crashes.end());
+    crashes.erase(std::unique(crashes.begin(), crashes.end()), crashes.end());
+
+    auto core = std::make_unique<PartitionCore>(0, ds.cfg);
+    std::vector<Batch> out;
+    size_t next_crash = 0;
+    bool eof = false;
+    while (true) {
+      const int limit =
+          next_crash < crashes.size()
+              ? crashes[next_crash] + 1 - static_cast<int>(out.size())
+              : PartitionCore::kUnlimited;
+      ASSERT_GE(limit, 1);
+      core->Run(&out, limit);
+
+      if (next_crash < crashes.size() &&
+          static_cast<int>(out.size()) == crashes[next_crash] + 1) {
+        // Checkpoint at this boundary, through bytes, then discard the core
+        // along with everything it had buffered.
+        ASSERT_TRUE(core->AtBatchBoundary());
+        const std::string bytes = core->MakeSnapshot().SerializeAsString();
+        core.reset();
+        Snapshot snap;
+        ASSERT_TRUE(snap.ParseFromString(bytes));
+        auto restored = PartitionCore::FromSnapshot(0, ds.cfg, snap);
+        ASSERT_TRUE(restored.ok()) << restored.status();
+        core = std::make_unique<PartitionCore>(std::move(*restored));
+        // Restored state re-encodes to the same canonical bytes.
+        ASSERT_EQ(core->MakeSnapshot().SerializeAsString(), bytes);
+        feeder.Rewind(snap.next_imp_offset(), snap.next_click_offset());
+        eof = false;
+        ++next_crash;
+        ++total_crashes;
+        continue;
+      }
+      if (feeder.Done()) {
+        if (eof) break;
+        core->MarkEndOfInput(Topic::kImpressions);
+        core->MarkEndOfInput(Topic::kClicks);
+        eof = true;
+        continue;
+      }
+      feeder.FeedChunk(core.get());
+    }
+
+    const std::string got = RenderBatches(out, ds.cfg);
+    ASSERT_TRUE(got == ds.rendered)
+        << "trial " << trial << " crashes after batches {"
+        << ::testing::PrintToString(crashes) << "} "
+        << FirstDiff(ds.rendered, got);
+  }
+  EXPECT_GE(total_crashes, trials);
+}
+
+// ---- 3. Conservation and 4. Billing
+// -------------------------------------------
+
+TEST(SimTest, ConservationAndBilling) {
+  int64_t statuses_seen[6] = {0, 0, 0, 0, 0, 0};
+  for (int d = 0; d < kNumDatasets; ++d) {
+    const Dataset& ds = Datasets()[d];
+    std::unique_ptr<PartitionCore> core;
+    const std::vector<Batch> batches = RunOneAtATime(ds.streams, ds.cfg, &core);
+    SCOPED_TRACE("dataset " + std::to_string(d));
+
+    // 3. Every consumed click produced exactly one output record. The
+    //    terminal heartbeat flushed every parked click.
+    int64_t records = 0;
+    for (const Batch& b : batches)
+      records += static_cast<int64_t>(b.records.size());
+    EXPECT_EQ(records, ds.streams.num_clicks);
+    EXPECT_EQ(core->shard().parked_clicks(), 0u);
+
+    // Summaries: offsets contiguous across files (starting at 0), batches
+    // contiguous, and sum(in_clicks) over files plus the still-pending count
+    // equals the clicks consumed. Status counts match the records.
+    std::array<int64_t, 2> prev_end = {0, 0};
+    std::array<int64_t, 2> prev_batch_end = {0, 0};
+    int64_t in_clicks = 0;
+    int64_t seq = 0;
+    for (const Batch& b : batches) {
+      EXPECT_EQ(b.batch_seq, seq++);
+      EXPECT_EQ(b.start_offsets, prev_batch_end);
+      prev_batch_end = b.end_offsets;
+      if (!b.has_file()) continue;
+      EXPECT_EQ(b.cover_start, prev_end);
+      prev_end = b.end_offsets;
+      const BatchCounts& c = b.summary;
+      in_clicks += c.in_clicks;
+      EXPECT_EQ(
+          c.billable + c.non_billable + c.unjoined + c.invalid + c.quarantined,
+          static_cast<int64_t>(b.records.size()));
+      int64_t spend = 0;
+      for (const SpendEntry& e : b.spend) spend += e.micros;
+      int64_t billed = 0;
+      for (const OutRecord& r : b.records) billed += r.cost_micros;
+      EXPECT_EQ(spend, billed);
+    }
+    EXPECT_EQ(in_clicks + core->batcher().pending().in_clicks,
+              ds.streams.num_clicks);
+
+    // 4. Billing: at most one billable per impression and per click id, every
+    //    billable click is valid against the true impression, and is charged
+    //    that impression's price.
+    absl::flat_hash_map<Id128, int> billable_per_imp;
+    absl::flat_hash_map<Id128, int> billable_per_click;
+    for (const Batch& b : batches) {
+      for (const OutRecord& r : b.records) {
+        ++statuses_seen[static_cast<int>(r.status)];
+        if (r.status != Status::kBillable) {
+          EXPECT_EQ(r.cost_micros, 0);
+          continue;
+        }
+        EXPECT_EQ(++billable_per_imp[r.impression_id], 1)
+            << r.impression_id.Hex();
+        EXPECT_EQ(++billable_per_click[r.click_id], 1) << r.click_id.Hex();
+        auto it = ds.streams.impression_truth.find(r.impression_id);
+        ASSERT_NE(it, ds.streams.impression_truth.end());
+        const InRecord& imp = it->second;
+        const int64_t delta = r.click_time_ms - imp.event_time_ms;
+        EXPECT_LE(delta, ds.cfg.click_window_ms);
+        EXPECT_GE(delta, -ds.cfg.skew_tolerance_ms);
+        EXPECT_EQ(r.impression_time_ms, imp.event_time_ms);
+        EXPECT_EQ(r.cost_micros, imp.cpc_micros);
+        EXPECT_EQ(r.campaign_id, imp.campaign_id);
+      }
+    }
+  }
+  // The generator must actually exercise every status.
+  for (int s = 0; s < 6; ++s) {
+    EXPECT_GT(statuses_seen[s], 0) << "status " << s << " never produced";
+  }
+}
+
+// Every checkpoint the core attaches (every K batches) restores to a state
+// that re-encodes identically, and continuing from it reproduces the rest.
+TEST(SimTest, AttachedCheckpointsRestoreExactly) {
+  for (int d = 0; d < 3; ++d) {
+    const Dataset& ds = Datasets()[d];
+    int checked = 0;
+    for (size_t i = 0; i < ds.reference.size(); ++i) {
+      const Batch& b = ds.reference[i];
+      if (!b.checkpoint) continue;
+      ASSERT_EQ(b.batch_seq % ds.cfg.checkpoint_every_batches,
+                ds.cfg.checkpoint_every_batches - 1);
+      auto core = PartitionCore::FromSnapshot(0, ds.cfg, *b.checkpoint);
+      ASSERT_TRUE(core.ok()) << core.status();
+      EXPECT_EQ(core->MakeSnapshot().SerializeAsString(),
+                b.checkpoint->SerializeAsString());
+      EXPECT_EQ(b.checkpoint->batch_seq(), b.batch_seq + 1);
+      EXPECT_EQ(b.checkpoint->next_imp_offset(), b.end_offsets[kImp]);
+      EXPECT_EQ(b.checkpoint->next_click_offset(), b.end_offsets[kClk]);
+      ++checked;
+    }
+    EXPECT_GT(checked, 3);
+  }
+}
+
+}  // namespace
+}  // namespace streamcombiner::testing

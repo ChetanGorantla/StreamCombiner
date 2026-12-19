@@ -20,3 +20,7 @@ sc_add_test(core_unit_test
 target_link_libraries(core_unit_test PRIVATE sc_core)
 target_compile_definitions(core_unit_test PRIVATE
   SC_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
+
+# Property and simulation tests (HANDOFF.md 10.2).
+sc_add_test(core_sim_test sim_test.cc sim_streams.cc)
+target_link_libraries(core_sim_test PRIVATE sc_core)
