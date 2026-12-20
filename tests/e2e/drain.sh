@@ -18,7 +18,9 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-IMPRESSIONS="${IMPRESSIONS:-4000000}"
+# Enough data that run D outlasts MIN_DRAINS drains at DRAIN_EVERY_S: with
+# parallel restores (D-052) 4M took run D only ~18 s, room for 2.
+IMPRESSIONS="${IMPRESSIONS:-8000000}"
 SEED="${SEED:-11}"
 WORKERS="${WORKERS:-2}"
 DRAIN_EVERY_S="${DRAIN_EVERY_S:-5}"

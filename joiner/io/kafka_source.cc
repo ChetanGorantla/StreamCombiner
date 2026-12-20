@@ -1,8 +1,11 @@
 #include "io/kafka_source.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <optional>
 #include <string_view>
+#include <thread>
 
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
@@ -31,6 +34,60 @@ void SetOrDie(RdKafka::Conf* conf, const std::string& k, const std::string& v) {
     spdlog::critical("kafka config {}={}: {}", k, v, err);
     std::exit(2);
   }
+}
+
+// Partitions restored at a time on assignment (D-052). Each holds its
+// decoded checkpoint until its restore finishes, which bounds the extra
+// memory; 4 overlaps S3 fetches with parsing on a 2-vCPU host.
+constexpr size_t kParallelRestores = 4;
+
+// One partition's claim, checkpoint load and restore, in that order.
+struct Restored {
+  std::optional<PartitionClaim> claim;
+  std::optional<PartitionCore> core;
+  std::string failure;  // set: the partition fails with this reason
+  int64_t claim_ms = 0, load_ms = 0, restore_ms = 0;
+};
+
+Restored Restore(int32_t p, const Config& cfg, PartitionTable* table,
+                 CheckpointStore* checkpoints) {
+  Restored r;
+  absl::Time t = absl::Now();
+  const auto lap = [&t] {
+    const absl::Time now = absl::Now();
+    const int64_t ms = absl::ToInt64Milliseconds(now - t);
+    t = now;
+    return ms;
+  };
+  absl::StatusOr<PartitionClaim> claim = RetryTransient(
+      absl::StrCat("claim p", p), [&] { return table->Claim(p); });
+  if (!claim.ok()) {
+    r.failure = "claim: " + claim.status().ToString();
+    return r;
+  }
+  r.claim = std::move(*claim);
+  r.claim_ms = lap();
+  const absl::StatusOr<std::optional<StoredCheckpoint>> snap =
+      RetryTransient(absl::StrCat("load checkpoint p", p),
+                     [&] { return checkpoints->Load(*r.claim); });
+  r.load_ms = lap();
+  if (!snap.ok()) {
+    r.failure = "checkpoint: " + snap.status().ToString();
+    return r;
+  }
+  if (!*snap) {
+    r.core.emplace(p, cfg);
+    return r;
+  }
+  absl::StatusOr<PartitionCore> restored =
+      PartitionCore::FromSnapshot(p, cfg, (*snap)->snapshot, (*snap)->deltas);
+  r.restore_ms = lap();
+  if (!restored.ok()) {
+    r.failure = "restore: " + restored.status().ToString();
+    return r;
+  }
+  r.core.emplace(std::move(*restored));
+  return r;
 }
 
 }  // namespace
@@ -108,38 +165,39 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
     std::exit(3);
   }
 
+  // Partitions are independent: claim, load and restore them in parallel
+  // (each in its own order), then register and assign them here, on the poll
+  // thread. Nothing is fetched until assign() below, as before.
+  const std::vector<int32_t> ps(imp.begin(), imp.end());
+  const absl::Time start = absl::Now();
+  std::vector<Restored> restored(ps.size());
+  {
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < std::min(ps.size(), kParallelRestores); ++t) {
+      threads.emplace_back([&] {
+        for (size_t i; (i = next.fetch_add(1)) < ps.size();) {
+          restored[i] = Restore(ps[i], cfg_.core, table_, checkpoints_);
+        }
+      });
+    }
+    for (std::thread& t : threads) t.join();
+  }
+
   std::vector<RdKafka::TopicPartition*> assign;
-  for (int32_t p : imp) {
-    const absl::StatusOr<PartitionClaim> claim = RetryTransient(
-        absl::StrCat("claim p", p), [&] { return table_->Claim(p); });
-    if (!claim.ok()) {
-      FailPartition(p, "claim: " + claim.status().ToString());
+  for (size_t i = 0; i < ps.size(); ++i) {
+    const int32_t p = ps[i];
+    if (!restored[i].failure.empty()) {
+      FailPartition(p, restored[i].failure);
       continue;
     }
-    const absl::StatusOr<std::optional<StoredCheckpoint>> snap =
-        RetryTransient(absl::StrCat("load checkpoint p", p),
-                       [&] { return checkpoints_->Load(*claim); });
-    if (!snap.ok()) {
-      FailPartition(p, "checkpoint: " + snap.status().ToString());
-      continue;
-    }
-    std::optional<PartitionCore> core;
-    if (*snap) {
-      absl::StatusOr<PartitionCore> restored = PartitionCore::FromSnapshot(
-          p, cfg_.core, (*snap)->snapshot, (*snap)->deltas);
-      if (!restored.ok()) {
-        FailPartition(p, "restore: " + restored.status().ToString());
-        continue;
-      }
-      core.emplace(std::move(*restored));
-    } else {
-      core.emplace(p, cfg_.core);
-    }
+    const PartitionClaim& claim = *restored[i].claim;
+    std::optional<PartitionCore>& core = restored[i].core;
     const int64_t next_imp = core->shard().next_offset(Topic::kImpressions);
     const int64_t next_clk = core->shard().next_offset(Topic::kClicks);
-    writer_->AddPartition(p, claim->generation);
-    router_->AddPartition(p, claim->generation, std::move(*core));
-    owned_[p] = claim->generation;
+    writer_->AddPartition(p, claim.generation);
+    router_->AddPartition(p, claim.generation, std::move(*core));
+    owned_[p] = claim.generation;
     {
       absl::MutexLock l(failed_mu_);
       failed_.erase(p);
@@ -148,9 +206,14 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
         RdKafka::TopicPartition::create(kImpressionsTopic, p, next_imp));
     assign.push_back(
         RdKafka::TopicPartition::create(kClicksTopic, p, next_clk));
-    spdlog::info("assigned p{} gen={} batch_seq={} offsets imp={} click={}", p,
-                 claim->generation, claim->batch_seq, next_imp, next_clk);
+    spdlog::info(
+        "assigned p{} gen={} batch_seq={} offsets imp={} click={} "
+        "(claim {} ms, load {} ms, restore {} ms)",
+        p, claim.generation, claim.batch_seq, next_imp, next_clk,
+        restored[i].claim_ms, restored[i].load_ms, restored[i].restore_ms);
   }
+  spdlog::info("restored {} partitions in {} ms", ps.size(),
+               absl::ToInt64Milliseconds(absl::Now() - start));
   const RdKafka::ErrorCode e = c->assign(assign);
   RdKafka::TopicPartition::destroy(assign);
   if (e != RdKafka::ERR_NO_ERROR) {
