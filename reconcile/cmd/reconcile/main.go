@@ -3,6 +3,9 @@
 // Redis spend equal to the billable cost in S3. Exit status 1 if any fails.
 //
 //	reconcile --endpoint http://localhost:4566 --redis localhost:6379 --run-id dev
+//
+// On AWS, --source athena reads the output through Athena (the Lambda's
+// path) instead of listing S3; both must give the same result.
 package main
 
 import (
@@ -30,16 +33,28 @@ func main() {
 		days     = flag.String("day", "", "comma-separated UTC days (YYYY-MM-DD) to check spend for; empty = all")
 		lateness = flag.Int64("lateness-ms", 5000, "allowed lateness L")
 		grace    = flag.Int64("grace-ms", 10000, "grace G")
+		source   = flag.String("source", "s3", "where to read the output: s3 (listing) or athena")
+		database = flag.String("athena-database", "streamcombiner", "Glue database (--source athena)")
+		table    = flag.String("athena-table", "output", "Glue table (--source athena)")
+		wg       = flag.String("athena-workgroup", "streamcombiner", "Athena workgroup (--source athena)")
 	)
 	flag.Parse()
-	st := check.Store{Client: check.NewS3(*endpoint, *region), Bucket: *bucket, Version: *version}
+	var src check.FactsReader
+	switch *source {
+	case "s3":
+		src = check.Store{Client: check.NewS3(*endpoint, *region), Bucket: *bucket, Version: *version}
+	case "athena":
+		src = check.Athena{Client: check.NewAthena(*region), Database: *database, Table: *table, Workgroup: *wg}
+	default:
+		log.Fatalf("unknown --source %q", *source)
+	}
 	rdb := redis.NewClient(&redis.Options{Addr: *redisAdr})
 	defer rdb.Close()
 	o := check.Options{RunID: *runID, LatenessMs: *lateness, GraceMs: *grace, Now: time.Now()}
 	if *days != "" {
 		o.Days = strings.Split(*days, ",")
 	}
-	r, err := check.Run(context.Background(), st, rdb, o)
+	r, err := check.Run(context.Background(), src, rdb, o)
 	if err != nil {
 		log.Fatal(err)
 	}

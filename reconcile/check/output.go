@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
@@ -88,6 +90,17 @@ func (s Spend) Add(r Record) {
 	s[day][r.CampaignID] += r.CostMicros
 }
 
+func (s Spend) merge(o Spend) {
+	for day, m := range o {
+		if s[day] == nil {
+			s[day] = map[int64]int64{}
+		}
+		for c, v := range m {
+			s[day][c] += v
+		}
+	}
+}
+
 // Day is the UTC day of an event time, as the worker keys spend.
 func Day(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format("2006-01-02")
@@ -108,6 +121,15 @@ func (st Store) ReadRun(ctx context.Context, runID string) (map[int32][]File, er
 		return nil, err
 	}
 	return ByPartition(cache), nil
+}
+
+// ReadFacts reads every output file of a run and reduces it to facts.
+func (st Store) ReadFacts(ctx context.Context, runID string) (Facts, error) {
+	files, err := st.ReadRun(ctx, runID)
+	if err != nil {
+		return Facts{}, err
+	}
+	return FactsOf(files), nil
 }
 
 // Refresh lists the run's output and reads the files not yet in cache
@@ -244,13 +266,20 @@ func ParseFile(body []byte, f *File) error {
 }
 
 // NewS3 returns a client for endpoint (LocalStack, path-style, test
-// credentials), or for AWS when endpoint is empty.
+// credentials), or for AWS when endpoint is empty, with the default
+// credential chain (environment, profile, instance role).
 func NewS3(endpoint, region string) *s3.Client {
-	opts := s3.Options{Region: region}
 	if endpoint != "" {
-		opts.BaseEndpoint = aws.String(endpoint)
-		opts.UsePathStyle = true
-		opts.Credentials = credentials.NewStaticCredentialsProvider("test", "test", "")
+		return s3.New(s3.Options{
+			Region:       region,
+			BaseEndpoint: aws.String(endpoint),
+			UsePathStyle: true,
+			Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
+		})
 	}
-	return s3.New(opts)
+	cfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion(region))
+	if err != nil {
+		log.Fatalf("aws config: %v", err)
+	}
+	return s3.NewFromConfig(cfg)
 }
