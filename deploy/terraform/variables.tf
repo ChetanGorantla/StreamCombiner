@@ -39,9 +39,9 @@ variable "infra_instance_type" {
 }
 
 variable "app_instance_type" {
-  description = "Three workers, the generator and the dashboard."
+  description = "Three workers, the generator and the dashboard. 8 GB: at 20K impressions/s the 1 h window's state plus a rebalance's restores exceeded 4 GB (t4g.medium OOM-killed the workers)."
   type        = string
-  default     = "t4g.medium"
+  default     = "t4g.large"
 }
 
 variable "admin_cidr" {

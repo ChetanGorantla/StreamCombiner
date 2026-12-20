@@ -9,15 +9,15 @@ locals {
   # Fixed, so the app's config can name the broker before infra boots.
   infra_ip = cidrhost(aws_subnet.public.cidr_block, 10)
   worker_json = jsonencode({
-    run_id         = var.run_id
-    num_partitions = var.partitions
-    brokers        = "${local.infra_ip}:9092"
-    redis_addr     = "${local.infra_ip}:6379"
-    aws_region     = var.region
-    bucket         = aws_s3_bucket.data.id
-    table          = aws_dynamodb_table.partitions.name
-    admin_addr     = "0.0.0.0:9100"
-    metrics_addr   = "0.0.0.0:9101"
+    run_id       = var.run_id
+    core         = { num_partitions = var.partitions }
+    brokers      = "${local.infra_ip}:9092"
+    redis_addr   = "${local.infra_ip}:6379"
+    aws_region   = var.region
+    bucket       = aws_s3_bucket.data.id
+    table        = aws_dynamodb_table.partitions.name
+    admin_addr   = "0.0.0.0:9100"
+    metrics_addr = "0.0.0.0:9101"
   })
 }
 
@@ -104,9 +104,9 @@ resource "aws_instance" "app" {
     partitions  = var.partitions
     rate        = var.impressions_per_sec
     worker_json = local.worker_json
-    images_etag = aws_s3_object.images.etag # new images replace the instance
+    images_etag = filemd5(var.images_path) # new images replace the instance
   })
   user_data_replace_on_change = true
-  depends_on                  = [aws_instance.infra, aws_vpc_endpoint.gateway]
+  depends_on                  = [aws_instance.infra, aws_vpc_endpoint.gateway, aws_s3_object.images]
   tags                        = { Name = "${var.name}-app" }
 }

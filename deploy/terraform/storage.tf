@@ -45,7 +45,8 @@ resource "aws_s3_object" "images" {
   bucket = aws_s3_bucket.ops.id
   key    = "artifacts/images.tar.gz"
   source = var.images_path
-  etag   = filemd5(var.images_path)
+  # Multipart upload: the ETag is not the file's MD5, so track the file.
+  source_hash = filemd5(var.images_path)
 }
 
 resource "aws_s3_object" "create_topics" {

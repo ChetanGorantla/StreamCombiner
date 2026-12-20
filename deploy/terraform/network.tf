@@ -3,8 +3,15 @@
 # dashboard. S3 and DynamoDB go through free gateway endpoints. The Lambda
 # has no internet access: it reaches Redis in the VPC, and Athena and
 # CloudWatch through interface endpoints, which cost less than a NAT gateway.
+# Regular zones only: an account with a Local Zone enabled lists it first
+# (us-east-1-atl-2a sorts before us-east-1a), and Local Zones have no t4g,
+# Lambda or interface endpoints.
 data "aws_availability_zones" "up" {
   state = "available"
+  filter {
+    name   = "opt-in-status"
+    values = ["opt-in-not-required"]
+  }
 }
 
 resource "aws_vpc" "this" {
