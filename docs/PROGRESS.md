@@ -433,3 +433,39 @@ recovery 13.9 s after `kill -9` (< 30 s). 26 of 27 sweep points meet both.
 - Delta capture looks up every inserted impression, roughly halving core
   throughput at 10M state. Still ~100× the need, so not optimized.
 - The sweep is not in CI (~90 min).
+
+## Phase 6: AWS (2026-12-20)
+
+**Gate met:** the demo ran on AWS (`tests/aws/demo.sh`, PASS), and every alarm fired on its injected fault. SLO metrics on AWS are in `docs/RESULTS.md` ("On AWS") and `docs/results/aws.csv`.
+
+### Built
+- **Terraform** (`deploy/terraform`, D-049):
+  - S3 (data, ops), DynamoDB, a VPC with gateway and interface endpoints, and EC2 (Kafka and Redis; workers, generator and dashboard).
+  - The reconcile Lambda on a 5-minute EventBridge schedule, the Glue table with run_id projection, an Athena workgroup, and one CloudWatch alarm per invariant.
+  - `make aws-build` packages the arm64 images and the Lambda.
+- **Reconciliation over Athena** (D-050): the check runs on per-file facts from an S3 listing or three Athena queries. The CLI takes `--source`; the Lambda publishes `Reconcile/DuplicateBillable`, `ConservationMismatch` and `SpendDriftMicros`.
+- **`tests/aws`:** `measure.sh` (throughput, latency, S3 write time and recovery per rate) and `demo.sh`.
+
+### Test results
+- **Go:** all tests pass, including Athena rows ⇒ the same facts and results as the S3 path. Swapping two columns fails it.
+- **Demo on AWS:**
+  - the S3 listing and Athena agreed exactly over 24,309 files (18.1M impressions), clean;
+  - alarms OK; clean after `kill -9`;
+  - injected Redis drift of 12,345 µ¢ → SpendDriftMicros alarm ALARM; `rebuild-spend` → 0 → OK;
+  - a forged output object → DuplicateBillable (4) and ConservationMismatch (1) alarms ALARM.
+- **Measurements:** all 4 points sustained the offered rate (2K–20K impressions/s).
+  - p99 2.4–3.1 s.
+  - Recovery 14.1–21.7 s up to 11M stored impressions; **31.5 s at 15.9M**, over the 30 s SLO.
+
+### Found along the way
+- **Latent since phase 2:** with no endpoint, the Go S3 client had no credentials, so `reconcile` and `rebuild-spend` had never worked on AWS. Fixed (D-050).
+- **Local Zones:** an account with a Local Zone enabled lists it first among AZs, which put the subnet where t4g, Lambda and interface endpoints don't exist. The AZ lookup now takes regular zones only.
+- **Image hash:** a multipart S3 upload's ETag is not the file's MD5, so the image object churned the app instance on every plan. It is now tracked by `source_hash`.
+- **OOM at 4 GB:** a t4g.medium app instance OOM-killed workers in a loop after a 20K/s run (every kill still a clean crash). The default is now t4g.large.
+- **`rebuild-spend`** cannot win its transaction under live load against real S3 (D-051, open); it works with traffic paused.
+
+### Known gaps
+- **Recovery** exceeds 30 s past ~12M stored impressions on this deployment. Each survivor restores its new partitions one after another (~1.3 s each from S3). Parallel restore on assign is the fix; it is not built.
+- **The reconcile Lambda's run time grows with the run** (~1.2 ms per output file). It reaches its 300 s timeout after ~8–9 h at 16 partitions. The output needs compaction for Athena, or the check needs to run incrementally.
+- **`rebuild-spend` needs quiet traffic** (D-051). The live alternatives need an owner decision.
+- **Partitions:** 16, not 256 (owner's choice of a minimal deployment, D-049).

@@ -77,6 +77,25 @@ make perf-sweep   # live load test at ~50K events/s over N, T and K, ~2 h
 Results, and how the defaults were chosen, are in
 [docs/RESULTS.md](docs/RESULTS.md).
 
+### AWS
+
+`deploy/terraform` deploys the whole system to one AWS region: S3,
+DynamoDB, EC2 for Kafka, Redis and the workers, and the reconcile Lambda
+(Athena) on a 5-minute schedule with an alarm per invariant. It needs
+Terraform, the AWS CLI and a profile (default `streamcombiner`).
+
+```sh
+make aws-build                                  # arm64 images + Lambda zip
+terraform -chdir=deploy/terraform init
+terraform -chdir=deploy/terraform apply         # ~5 min; ~$6/day while up
+tests/aws/measure.sh                            # SLO metrics -> docs/results/aws.csv
+make aws-demo                                   # chaos, injected drift, alarms
+terraform -chdir=deploy/terraform destroy       # removes everything, output included
+```
+
+The instances have no inbound access; the scripts use SSM. Pass
+`-var admin_cidr=<your ip>/32` to open the dashboard on port 8080.
+
 ## Layout
 
 ```

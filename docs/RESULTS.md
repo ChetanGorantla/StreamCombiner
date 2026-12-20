@@ -167,3 +167,59 @@ be roughly 10 s + 20–25 s + replay, over 30 s. This machine cannot run that
 state, so it is an estimate. Levers, none implemented: restore partitions in
 parallel on assign, run more workers (state per survivor falls), or a shorter
 W. Cooperative rebalancing is ruled out (invariant 10).
+
+## On AWS (phase 6)
+
+The same system on AWS (`deploy/terraform`, D-049), measured with
+`tests/aws/measure.sh` (raw data: [results/aws.csv](results/aws.csv)). The
+method is the sweep's: a 120 s warm-up, a 60 s window, then `kill -9` of
+one worker and the wall time until every partition is caught up again
+(lag ≤ L + 2 s). Recovery and latency run against real S3, DynamoDB and
+Redis. The defaults (N = 5000, T = 2 s, K = 15) are unchanged.
+
+- **Setup.** us-east-1, 16 partitions, one Kafka broker and Redis on a
+  t4g.medium. Three workers, the generator and the dashboard share one app
+  instance (2 Graviton vCPUs): t4g.medium for the first three rows, then
+  t4g.large (8 GB) after the OOM described below.
+- **W.** The spec's 1 h window, so state keeps growing through the run. The
+  rows were taken in sequence, which is why "stored" rises.
+
+| App instance | Offered imp/s | events/s | events/CPU-s | Worker cores | p50 (ms) | p99 (ms) | S3 write p50 / p99 (ms) | Stored | Recovery (s) | Survivor restore + replay (s) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| t4g.medium | 2,000 | 2,200 | 13.6K | 0.16 | 1,116 | 2,596 | 39 / 392 | 4.9M | 14.6 | 0.3 |
+| t4g.medium | 10,000 | 10,365 | 44.5K | 0.23 | 1,149 | 3,127 | 39 / 554 | 7.1M | 14.1 | 0.3 |
+| t4g.medium | 20,000 | 20,577 | 97.0K | 0.21 | 1,107 | 2,440 | 39 / 227 | 10.9M | 21.7 | 8.1 |
+| t4g.large | 20,000 | 20,601 | 93.6K | 0.22 | 1,109 | 2,434 | 39 / 232 | 15.9M | **31.5** | 12.6 |
+
+### Against the SLOs
+
+1. **Zero loss and duplication.** Held through every fault on AWS:
+   - six `kill -9`s, an OOM crash loop, an instance resize, and the rebalances each caused;
+   - with the output held still after five of them, the S3 listing and Athena agreed exactly and were clean over 24,309 files (18.1M impressions, 304,384 billable clicks);
+   - after the sixth, the Lambda was clean over 25,552 files.
+2. **p99 latency < 10 s.** Met at every rate: p99 2.4–3.1 s, p50 1.1 s.
+   - That is about 1 s above the local sweep at the same N and T. At these rates a batch is cut by T (2 s of event time), so p50 is near the batch span.
+   - Real S3 PUTs take 39 ms at the median, with a 230–550 ms tail.
+3. **Recovery < 30 s.** Met up to ~11M stored impressions; missed at 15.9M (31.5 s). The survivors' logs break it down:
+   - ~10 s for the session timeout;
+   - ~10.5 s for each survivor to restore its 8 new partitions *one after another*, ~1.3 s each (≈1M impressions per partition, fetched from S3);
+   - the replay of the input that arrived meanwhile.
+
+   This is the sequential-restore limit RESULTS predicted for production scale ("Recovery at production scale"). It arrives at 16M stored impressions on AWS, not 90M, because a restore from real S3 on 2 vCPUs costs ~1.3 µs per impression against ~0.2 µs locally. At the full 1 h window at 20K/s (72M impressions), recovery would be several times the SLO.
+4. **Events/s/core.** 14K–97K input events per worker CPU-second, rising with rate.
+   - At 20K/s the three workers used 0.22 of a core in all, so fixed costs dominate here (polling, heartbeats, timers).
+   - The local sweep's 330K/s/core at 49K events/s on an M-series core is the better estimate of marginal cost.
+   - The rate this deployment could sustain was bounded by memory, not CPU: see below.
+
+### Found on AWS
+
+- **OOM at 4 GB.** After the 20K/s run on t4g.medium, the restart of the killed worker caused a second rebalance. The survivors' restores, on top of the 1 h window's ~11M impressions, exceeded 4 GB, and the kernel OOM-killed workers in a loop (each a crash, so still exactly-once). Resizing to t4g.large let them restore and catch up. The default is now t4g.large. Memory, not CPU, bounds this deployment: state at 20K/s and W = 1 h is ~72M impressions, ~9 GB.
+- **Eager rebalancing costs twice per failure.** A worker coming *back* also makes every member revoke and restore everything (seen in the logs after `docker start`).
+- **`rebuild-spend` does not finish under live load against S3** (D-051). Each attempt re-reads the output (~2 s at 20K files), and its transaction aborts if any partition applies a batch meanwhile. With 16 partitions cutting every 2 s, all 20 attempts lost. With the generator paused it rebuilt from 22,969 files and cleared the drift.
+- **The reconcile Lambda's time grows with the run.** Athena reads every small JSON file each time: ~1.2 ms per file, 28 s at 23K files. The 300 s timeout would arrive after ~8–9 h of a run at 16 partitions.
+
+### Levers (not implemented)
+
+- **Restore partitions in parallel on assign.** This removes the ~10 s that took recovery past 30 s.
+- **Compact the output for Athena, or reconcile incrementally.** The Lambda's cost currently grows without bound.
+- **Make `rebuild-spend` live.** List only new keys per partition, or correct spend by an additive delta computed from an atomic snapshot. Either needs a DECISIONS entry, since HANDOFF.md 9 specifies RENAME.
