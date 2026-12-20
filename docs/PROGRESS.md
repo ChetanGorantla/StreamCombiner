@@ -275,3 +275,102 @@ campaigns.
 - A restarted or rebalanced worker reloads every partition from its last
   checkpoint (eager rebalance). Correct, but it replays up to K batches per
   partition on every rebalance.
+
+## Phase 4: Dashboard and ops (2026-12-19)
+
+**Gate met:** every §10.3 scenario passes: replay_diff, zombie, s3_outage,
+redis_outage, stuck_partition, future_ts, retention_gap.
+
+### Built
+- **Admin gRPC** (`joiner/io/admin_server`, D-039):
+  - GetStatus returns per-partition state (RUNNING, DRAINING, DRAINED,
+    FAILED), offsets, watermarks, state sizes, batch_seq and counters.
+  - SetFailpoint (INVALID_ARGUMENT for an unknown name) and Drain.
+- **Metrics** (`joiner/io/metrics`, prometheus-cpp on `metrics_addr`):
+  - Counters: per-status output, `input_records_total{topic,kind}`,
+    duplicate impressions, fences, nondeterminism, spend gap.
+  - Per-partition gauges for state size and watermark lag.
+  - Histograms: `e2e_latency_ms`, `batch_write_ms`, `recovery_ms`.
+- **Graceful drain** (router and source, D-035): each partition runs to
+  its next natural cut, checkpoints there and stops. Then the worker
+  revokes and exits 0, or gives up after `drain_timeout_ms`.
+- **`pending_clicks` in BATCH_SUMMARY; output v2** (owner decision, D-036):
+  conservation is exact at every file, even with clicks parked.
+- **Reconciliation** (`reconcile/check`, `reconcile/cmd/reconcile`, D-037):
+  the §9 invariants, exact during live traffic (Redis is read before S3,
+  and spend is compared up to the applied marks).
+- **`tools/rebuild-spend`** (D-038): rebuilds the day hashes from S3 under
+  WATCH, incrementally, safe while workers keep applying.
+- **Dashboard** (`dashboard/`, D-041):
+  - Go backend with SSE and plain HTML/JS.
+  - Workers come from docker labels or `--workers`.
+  - Partition table (owner, generation, offsets, lags, sizes, zombie
+    claims), throughput and status counters, p99, spend against budget,
+    event log.
+  - Controls: budget, generator knobs, kill/freeze/unfreeze/start,
+    drain, arm a failpoint.
+  - `GET /api/state` for scripts.
+- **Containers** (D-043): worker image (vcpkg release triplets, cached
+  dependency layer) and a Go image. `make app-up` runs 3 workers, the
+  generator and the dashboard (localhost:8080).
+- **Generator**: counts records sent stamped ahead (`future_impressions`,
+  `future_clicks`).
+- **Scenarios** (D-042): s3_outage, redis_outage, stuck_partition,
+  future_ts, retention_gap, drain. replay_diff and zombie now also
+  reconcile. All run in `make e2e` and in CI.
+
+### Tests
+| Check | Result |
+|---|---|
+| `make test` | 92/92 C++ tests. New: drain stops at the next boundary and resumes byte-identically; Admin over a real gRPC channel; metrics gauges and p99; sim conservation at every file. Go tests pass, incl. reconcile (duplicates, gaps, lost click, drift, in-flight batch, midnight skip, golden decode), rebuild plan, dashboard routes, future-stamp counts. |
+| **replay_diff**, 3 workers | 47 crashes (after_output_put 15, after_redis 10, after_ckpt_pointer 5, after_ckpt_data 4, mid_batch 4, kill -9 9), 50 lives, generations up to 18. **1066 objects and spend identical; reconcile clean.** |
+| **zombie** | frozen worker fenced (20 FENCED lines), exit 5. **1885 objects and spend identical; reconcile clean.** |
+| **s3_outage**, 60 s | 0 batches completed during the outage; consumer lag 3.6k → 103k; the backlog drained in ~3 s after recovery; reconcile clean over 624 files. |
+| **redis_outage**, 60 s, queue cap 10 | output kept flowing (64 → 544 batches); 336 updates dropped. Reconcile reported 1,093,720,000 micros of drift. `rebuild-spend` during live traffic, then **reconcile clean** over 656 files. |
+| **stuck_partition**, 40 s | p3 lag 45 s; every other partition ≤ 5.1 s; p99 2028 → 2035 ms; p3 caught up at once after release; reconcile clean. |
+| **future_ts**, 0.001 for 40 s | lags 5.0–5.2 s throughout. 83 impressions + 5 clicks sent ahead = `in_quarantined` 88, `QUARANTINED_TIMESTAMP` 5. Reconcile clean. |
+| **retention_gap** | checkpoint at 1305, log start moved to 1730: p3 FAILED (log alert and dashboard event); the worker kept running (155 → 305 batches in 20 s); reconcile clean. |
+| **drain**, 4M impressions | 6 complete drains in 10 lives. **30/30 drained partitions resumed at exactly their drain checkpoint**; output identical to the clean run; reconcile clean. |
+| budget | still passes |
+
+### Found along the way
+- The Go 1.22+ mux panics if a method-less pattern overlaps `GET /`. A
+  route test now covers that.
+- `recovery_ms` first compared the watermark (always ≥ L behind) with a
+  2 s threshold, so it never ended. It now uses watermark + L.
+- Live scenarios must wait for the consumer group to settle. Otherwise a
+  later joiner's rebalance shows partitions with no watermark yet.
+- A FAILED partition stayed in a worker's status after a rebalance moved
+  it away. Revoking now clears the set.
+- On containers (`make app-up`), a drain, kill/start, freeze and failpoint
+  through the dashboard all worked. A frozen worker was fenced on
+  resuming (exit 5), restarted by its restart policy, and rejoined.
+  Reconcile of that run was clean over 607 files. Two dashboard fixes
+  came out of this:
+  - Events no longer repeat every second while a worker is unreachable.
+  - Exits come from Docker's event stream. A fenced worker restarted
+    before any poll saw it, so the fence was missing from the log.
+- After the full e2e suite, Colima's 59 GB Docker disk was full. Kafka
+  could not write `__consumer_offsets`, and the app's consumer group
+  never stabilized. The cause is LocalStack: it keeps every S3 object
+  over 512 KiB in an unlinked temp file (D-028), about 43 GB after a day
+  of e2e runs. `docker compose restart localstack` freed it, then Kafka
+  was restarted. LocalStack is in-memory by design, so that wipes its S3
+  and DynamoDB data. A run's Redis keys must then be reset too: they
+  hold generations the new claims start below.
+
+### Known gaps
+- §9's Lambda, CloudWatch metrics and alarms are phase 6. Here reconcile is
+  a CLI.
+- The dashboard's kill, freeze and start controls need containers (`make
+  app-up`); with native workers (`--workers`) only drain and failpoints
+  work.
+- A Redis update dropped for a partition's very last batch shows as drift
+  only once a later batch of that partition is applied (D-037).
+- Eager rebalance still reloads every partition on any membership change.
+- LocalStack's held temp files grow with every e2e run. Restart LocalStack
+  (`docker compose -f deploy/docker-compose.yml restart localstack`)
+  between long sessions.
+- The dashboard page was smoke-tested in Node (the script renders live
+  state with no errors) and its API end to end, but not yet looked at in
+  a browser.

@@ -52,6 +52,21 @@ one). Failpoints come from `STREAMCOMBINER_FAILPOINTS`, e.g.
 | Redis      | `localhost:6379` | `redis:6379`       |
 | LocalStack | `localhost:4566` | `localstack:4566`  |
 
+### Dashboard and operations
+
+```sh
+make app-up            # 3 worker containers, live generator, dashboard: http://localhost:8080
+make reconcile RUN=dev # invariant checks over S3 output and Redis spend
+make app-down
+```
+
+The dashboard shows partitions, throughput, p99 latency, spend against
+budget and an event log. It can set budgets, change generator knobs, and
+kill, freeze, unfreeze, start, drain or arm a failpoint on a worker.
+`go run ./tools/rebuild-spend --run-id dev --day YYYY-MM-DD` rebuilds a
+day's Redis spend from S3 after a Redis outage. `make e2e` runs every
+§10.3 scenario plus `drain`.
+
 ## Layout
 
 ```

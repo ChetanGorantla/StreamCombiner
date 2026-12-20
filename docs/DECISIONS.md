@@ -648,3 +648,196 @@ live-traffic form can be added in phase 4 with `reconcile/check`.
 - **`make test`** exports `SC_REDIS_ADDR`, so the Lua script is tested
   against the compose Redis. Without it, the test is skipped (e.g. in the
   CI `cpp` job, which has no Redis).
+
+## D-035 Graceful drain checkpoints at the next natural boundary (phase 4)
+
+**Decision.** `Admin.Drain` runs every owned partition to its *next* N/T
+cut. That batch is cut exactly as it would be anyway (invariant 4), carries
+a full snapshot (attached if it was not already a checkpoint boundary), and
+the partition then stops: the router runs it no further and the poll
+thread pauses its topics. The poll thread keeps polling meanwhile, because
+the partitions still running need input to reach their cut. Once every
+partition is drained, or `drain_timeout_ms` (30 s) passes, the worker
+closes the consumer. Closing revokes the partitions and waits for the
+writers, so the drain checkpoints commit. The worker then exits 0. A
+partition that found no boundary in time is revoked like any other and
+resumes from its previous checkpoint.
+
+**Why not §6.5 literally.** HANDOFF.md 6.5 says "stop polling → wait for
+writers → checkpoint each partition at its last completed boundary". A
+running core has usually processed records past its last cut, and the
+state at that cut no longer exists: snapshots are taken only at cuts, and
+only every K batches. Taking one at every cut would cost a full snapshot
+per batch until phase 5's incremental checkpoints. Stopping without a new
+checkpoint ("resume from the last one") meets "no batch spans two
+versions" only by luck.
+
+**Alternatives.** (a) Snapshot every cut: too costly now. (b) Cut early at
+drain time: forbidden (§12, "on shutdown"). (c) Revoke at once and replay
+from the last checkpoint: correct (like a crash), but the new version
+re-cuts batches the old version had processed.
+
+**Exactly-once.** Cuts are unchanged, and the drain checkpoint is an
+ordinary checkpoint written by the usual writer sequence after its batch.
+A timed-out partition is a crash-style resume. `tests/e2e/drain.sh`
+checks that every drained partition's next owner resumes at the drained
+`batch_seq` and offsets, and that the output is byte-identical to a clean
+run.
+
+## D-036 BATCH_SUMMARY gains `pending_clicks`; output_version v2 (owner decision, phase 4)
+
+**Decision.** The owner chose this when asked. The last field of every
+summary is `pending_clicks`: the clicks parked at the cut. Their output
+records come in later files. Per partition, for every prefix of files:
+sum of `in_clicks` = number of output records + the last file's
+`pending_clicks`. §9 invariant 2, as written, holds only after a terminal
+flush. With this field, `reconcile` can check it exactly at every file
+while traffic flows. Because the format changed, the default
+`output_version` is now "v2" (HANDOFF.md 3.4: bump on semantic changes),
+so v1 and v2 files never share a prefix. Golden file, diff-runs and
+reconcile follow.
+
+**Alternatives.** (a) Require outputs ≤ in_clicks and equality only for
+flushed runs: a click lost during live traffic would look like a parked
+one. (b) A bound on the difference: heuristic.
+
+**Exactly-once.** Unchanged, and the bytes stay deterministic. The parked
+count at a cut is a pure function of shard state, and snapshots restore
+it (the sim test now checks the equality at every file).
+
+## D-037 Reconciliation is exact during live traffic (phase 4)
+
+**Decision.** `reconcile/check` reads Redis first, in one MULTI: every
+`{run}:spend:{day}` hash and `{run}:applied:p*` mark. The spend script
+updates a batch's spend and its mark atomically, so the snapshot holds
+exactly the batches up to each mark, minus any dropped. Then it lists and
+reads S3. Each file is PUT before its Redis update, so every batch up to a
+mark is in the listing. Spend is compared with the billable cost of files
+at or below their partition's mark. Files past the mark that have billable
+records are reported as `unapplied_files` (in flight) and are not drift.
+Duplicates and conservation (D-036, plus contiguous offsets and summary
+counts = record counts) cover every file. Days default to all days found.
+The §9 skip (a day's first L + G after midnight) is kept.
+
+**Limitation.** A dropped update shows as drift once a later batch of that
+partition is applied. During live traffic that is seconds; a partition
+that never writes again hides it, though the worker's
+`redis_spend_gap_total` still counts it.
+
+**Exactly-once.** A checker; it changes nothing.
+
+## D-038 rebuild-spend: several days, WATCH-guarded and incremental (phase 4)
+
+**Decision.** `tools/rebuild-spend --run-id R --day D1[,D2]` reads every
+output file once. Then, under WATCH on all `--partitions` applied keys, it:
+1. reads the marks,
+2. lists S3 again, reading only new files,
+3. sums each listed day's billable cost from S3,
+4. in one MULTI: writes each day to a temp key with the 48 h TTL, RENAMEs
+   it over the hash, and sets each mark to the partition's last listed
+   batch.
+
+A worker update in that window aborts the transaction, and the tool
+retries (incremental, so cheap). Applied marks are per partition, not per
+day. So if a batch past an old mark carries spend on a day not being
+rebuilt, the tool refuses and names those days.
+
+**Exactly-once.** The marks are read before the listing, so the listing
+contains every batch up to them. The new hash holds exactly the listed
+batches, and the new marks make workers treat those batches as
+DUPLICATE. Unlisted batches apply on top as usual. `redis_outage` runs
+the tool during live traffic and then requires a clean reconcile.
+
+## D-039 Admin and metrics details (phase 4)
+
+- Admin gRPC (`io/admin_server`) is insecure, on `admin_addr`
+  (0.0.0.0:9100); Prometheus on `metrics_addr` (0.0.0.0:9101). Both are
+  for the local network only. `worker_id` defaults to `hostname:pid`.
+  These are new config keys, with `drain_timeout_ms`.
+- GetStatus reports router partitions (RUNNING, DRAINING, DRAINED) and the
+  source's FAILED partitions. Its counters map mirrors the Prometheus
+  counters:
+  - `input_<kind>`, `output_<STATUS>`
+  - `dup_impressions`, `fenced`, `nondeterminism_detected`,
+    `redis_spend_gap`
+  - `batches_cut`, `batches_written`, `last_recovery_ms`
+  - `e2e_latency_p99_ms`, computed over the worker's last 4096 billable
+    records
+- Watermark-lag gauges (`watermark_lag_ms{partition,topic}`) are exported
+  in every mode. In dataset mode they are simply large, because a worker
+  cannot tell the modes apart (the spec says "live mode only").
+- `recovery_ms` runs from a partition's assignment until both topics'
+  latest event times (watermark + L) are within 2 s of the wall clock.
+- Every wall-clock reading is for metrics only (invariant 2).
+
+## D-040 s3_outage freezes LocalStack, so DynamoDB too (phase 4)
+
+LocalStack serves S3 and DynamoDB in one container (D-001), so `docker
+pause localstack` takes out the checkpoint store as well as S3. That is
+stricter than an S3-only outage: no claims or pointer updates either. The
+scenario checks that no batch completes during the outage (no output
+confirmed, so no checkpoint), that consumer lag rises, that the backlog
+drains afterwards, and that reconciliation is clean.
+
+## D-041 Dashboard details (phase 4)
+
+- Workers come from Docker discovery (label `streamcombiner.role=worker`,
+  admin port from `streamcombiner.admin-port`, address = container IP),
+  or from `--workers name=host:port,...`. HANDOFF.md 8 allows "config or
+  docker labels". The e2e scenarios use the static form with native
+  workers (D-026); kill, freeze and start then need a container.
+- `GET /api/state` returns the current frame as JSON, so scripts can read
+  partition states, lags and counters.
+- A partition's owner is the worker reporting the highest generation.
+  Other claimants (a zombie) are listed beside it.
+- The event log comes from changes between polls: workers appearing,
+  changing state or becoming unreachable; increases in fenced,
+  nondeterminism and spend-gap counters; FAILED partitions; ownership
+  changes; and the dashboard's own control actions. With Docker it also
+  follows the `die` event stream, because a worker often exits before a
+  poll sees its last counters. Exit 5 is logged as fenced, 137 as killed
+  or a failpoint, and 0 as drained or stopped.
+- A **Start** control (`docker start`) sits beside kill, freeze and
+  unfreeze. `docker kill` counts as a manual stop, so the restart policy
+  does not bring the worker back.
+
+## D-042 Phase-4 e2e harness (phase 4)
+
+- Live scenarios run native workers (D-026). Each worker slot gets its own
+  admin and metrics ports (19100+i, 19200+i), and the dashboard reads them
+  with `--workers`.
+- "Current" means every partition is RUNNING with both watermark lags in
+  [0, 10 s]. A lag is about L (5 s) when current.
+- **stuck_partition** pauses impressions p3 for 40 s. p3's lag must reach
+  30 s or more, every other partition must stay current, billable p99 may
+  rise by at most 1.5× + 2 s, and p3 must catch up after release.
+- **future_ts** sets `future_ts_prob=0.001` for 40 s. No lag may go
+  negative (a jump) or above 10 s. The generator now counts records sent
+  stamped ahead, duplicate sends included. S3 `in_quarantined` must equal
+  impressions + clicks sent ahead, and `QUARANTINED_TIMESTAMP` records
+  must equal the clicks.
+- **redis_outage** uses `redis_pending_cap=10` by default, so the 60 s
+  outage overflows the queue. That exercises the gap path: reconcile must
+  report drift, then `rebuild-spend` runs during traffic, then reconcile
+  must be clean. With the default cap there is no gap and reconcile must
+  be clean directly.
+- **retention_gap** kills the only worker after p3's first checkpoint and
+  deletes impressions p3 up to its high watermark (`kafka-delete-records`,
+  i.e. retention, sooner). After restart, p3 must be FAILED (log alert and
+  dashboard event), the worker must keep running, and the other partitions
+  must stay current.
+- **drain** is phase 4's "graceful drain" check, beyond §10.3, on a
+  dataset.
+- replay_diff and zombie now also run reconcile on the faulty run.
+
+## D-043 Containers for the `app` profile (phase 4)
+
+The worker image builds its vcpkg dependencies in their own layer, which
+depends only on `vcpkg.json` and the overlay triplets
+(`joiner/triplets/*-linux-release`: release-only, static). Host and target
+triplets are the same, so no debug builds happen. The Dockerfile avoids
+BuildKit-only syntax, because Colima's Docker CLI uses the legacy builder.
+Go binaries ship in one distroless image. `make app-up` runs 3 worker
+replicas (`restart: always`, so a drained or fenced worker comes back),
+the live generator and the dashboard (Docker socket mounted), all on run
+"dev". The e2e scenarios do not need the images.
