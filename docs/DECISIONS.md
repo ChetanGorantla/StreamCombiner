@@ -918,3 +918,33 @@ The ms histograms (`e2e_latency_ms`, `batch_write_ms`, `recovery_ms`) had
 buckets at 1, 2, 5 and 10 s, too coarse to place a p99 against a 10 s SLO.
 They now have 250–1000 ms steps from 250 ms to 10 s. The sweep interpolates
 a quantile within its bucket. Metrics only; nothing on the output path.
+
+## D-048 Load-test method and defaults (phase 5)
+
+- **Workload.** 16 partitions, 3 native workers, the live generator at 48K
+  impressions/s (~49K events/s with clicks and heartbeats). Its campaigns
+  file (`tests/perf/campaigns.yaml`) has budgets that never bind, so the ad
+  server never cuts traffic during a run.
+- **W = 120 s, not 1 h.** At 50K events/s a 1 h window holds ~180M
+  impressions (~22 GB), more than the 16 GB test machine, and would need an
+  hour per point to reach steady state. With 120 s the state is at its
+  steady size (~6M) within the warm-up. RESULTS.md estimates recovery at 1 h
+  from the measured restore and replay rates.
+- **Each point starts clean.** Topics are reset and LocalStack is
+  restarted, which also frees its held temp files (phase 4 finding).
+- **Measured quantities.** Latency comes from the workers' `e2e_latency_ms`
+  histograms (D-047), as window deltas summed over workers. Throughput per
+  core is input records per worker CPU-second (`ps`). Recovery is wall
+  time from `kill -9` until every partition is caught up (lag ≤ L + 2 s), so
+  it includes the 10 s session timeout; the workers' `recovery_ms` (assign
+  → caught up) is reported alongside.
+- **Host sleep.** The first sweep was invalid: the Mac (on battery) slept,
+  pausing the VM and Kafka. The sweep now holds `caffeinate -i` for its
+  lifetime, stops below 25% battery, and marks a point not ok if the
+  window fell short of the offered rate or recovery timed out.
+- **Defaults unchanged.** N = 5000, T = 2 s, K = 15 meet both SLOs with a
+  wide margin (p99 1.7 s, recovery 13.9 s). The checkpoint interval at
+  these defaults (~24 s of data) is well under the ~90 s that D7's sizing
+  allows (RESULTS.md).
+
+Nothing here touches output or checkpoints, so exactly-once is unaffected.
