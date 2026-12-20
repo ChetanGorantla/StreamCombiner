@@ -127,7 +127,8 @@ func TestParseGoldenFile(t *testing.T) {
 	}
 	s := f.Summary
 	if s.Partition != 7 || s.BatchSeq != 1234 || s.InClicks != 6 || s.PendingClicks != 3 ||
-		len(f.Records) != int(s.Outputs()) || !countsMatch(f) {
+		len(f.Records) != int(s.Outputs()) ||
+		!countsMatch(FactsOf(map[int32][]File{7: {f}}).Files[7][0]) {
 		t.Fatalf("golden summary %+v, %d records", s, len(f.Records))
 	}
 	if err := parseKey("R/output/v2/p007/b0000001234_i81204_c40118.jsonl", &f); err != nil ||

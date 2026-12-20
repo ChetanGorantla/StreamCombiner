@@ -136,26 +136,80 @@ func scan(ctx context.Context, rdb *redis.Client, pattern string) ([]string, err
 	return keys, nil
 }
 
-// Run reads Redis first, then S3: every batch up to an applied mark was PUT
-// before its Redis update, so its file is in the listing, and the
-// comparison is exact even while workers keep writing.
-func Run(ctx context.Context, st Store, rdb *redis.Client, o Options) (Result, error) {
+// FactsReader reads a run's output facts: Store (an S3 listing) or Athena.
+type FactsReader interface {
+	ReadFacts(ctx context.Context, runID string) (Facts, error)
+}
+
+// Run reads Redis first, then the output: every batch up to an applied mark
+// was PUT before its Redis update, so its file is in the output read after,
+// and the comparison is exact even while workers keep writing.
+func Run(ctx context.Context, src FactsReader, rdb *redis.Client, o Options) (Result, error) {
 	snap, err := ReadRedis(ctx, rdb, o.RunID)
 	if err != nil {
 		return Result{}, err
 	}
-	files, err := st.ReadRun(ctx, o.RunID)
+	facts, err := src.ReadFacts(ctx, o.RunID)
 	if err != nil {
 		return Result{}, err
 	}
-	return Evaluate(files, snap, o), nil
+	return EvaluateFacts(facts, snap, o), nil
+}
+
+// Facts is what the invariants need from a run's output files: per-file
+// summaries and aggregates, by partition (each in batch_seq order), and the
+// billable click_ids that appear more than once. Both sources produce it:
+// FactsOf from files read from S3, and Athena.ReadFacts from queries.
+type Facts struct {
+	Files    map[int32][]FileFacts
+	Repeated map[string]int // billable click_id → count, only counts > 1
+}
+
+// FileFacts is one output file, reduced to what the invariants read.
+type FileFacts struct {
+	Key      string
+	BatchSeq int64
+	Summary  Summary
+	Counts   Summary // status counts of its records (status fields only)
+	Records  int64   // records, BATCH_SUMMARY excluded
+	Spend    Spend   // its billable cost by day and campaign
+}
+
+// FactsOf reduces files read from S3 to facts.
+func FactsOf(files map[int32][]File) Facts {
+	f := Facts{Files: map[int32][]FileFacts{}, Repeated: map[string]int{}}
+	billable := map[string]int{}
+	for p, fs := range files {
+		for _, file := range fs {
+			ff := FileFacts{Key: file.Key, BatchSeq: file.BatchSeq, Summary: file.Summary,
+				Counts: statusCounts(file.Records), Records: int64(len(file.Records)), Spend: Spend{}}
+			for _, rec := range file.Records {
+				if rec.Status == "BILLABLE" {
+					billable[rec.ClickID]++
+					ff.Spend.Add(rec)
+				}
+			}
+			f.Files[p] = append(f.Files[p], ff)
+		}
+	}
+	for id, n := range billable {
+		if n > 1 {
+			f.Repeated[id] = n
+		}
+	}
+	return f
 }
 
 // Evaluate checks the invariants over files read after snap.
 func Evaluate(files map[int32][]File, snap RedisSnapshot, o Options) Result {
+	return EvaluateFacts(FactsOf(files), snap, o)
+}
+
+// EvaluateFacts checks the invariants over facts read after snap.
+func EvaluateFacts(facts Facts, snap RedisSnapshot, o Options) Result {
 	var r Result
-	billable := map[string]int{}
 	s3spend := Spend{}
+	files := facts.Files
 
 	parts := make([]int32, 0, len(files))
 	for p := range files {
@@ -180,32 +234,24 @@ func Evaluate(files map[int32][]File, snap RedisSnapshot, o Options) Result {
 			endImp, endClick = s.EndImpOffset, s.EndClickOffset
 			r.Totals.add(s)
 			inClicks += s.InClicks
-			outputs += int64(len(f.Records))
+			outputs += f.Records
 			if inClicks != outputs+s.PendingClicks {
 				r.ConservationMismatch++
 				r.problem("%s: %d clicks in, %d output, %d pending", f.Key, inClicks, outputs, s.PendingClicks)
 			}
 
 			applies := hasApplied && f.BatchSeq <= applied
-			for _, rec := range f.Records {
-				if rec.Status != "BILLABLE" {
-					continue
-				}
-				billable[rec.ClickID]++
-				if applies {
-					s3spend.Add(rec)
-				}
+			if applies {
+				s3spend.merge(f.Spend)
 			}
 			if !applies && s.Billable > 0 {
 				r.UnappliedFiles++
 			}
 		}
 	}
-	for id, n := range billable {
-		if n > 1 {
-			r.DuplicateBillable += n - 1
-			r.problem("click_id %s billed %d times", id, n)
-		}
+	for id, n := range facts.Repeated {
+		r.DuplicateBillable += n - 1
+		r.problem("click_id %s billed %d times", id, n)
 	}
 
 	days := o.Days
@@ -256,9 +302,20 @@ func Evaluate(files map[int32][]File, snap RedisSnapshot, o Options) Result {
 	return r
 }
 
-func countsMatch(f File) bool {
+// countsMatch reports whether a file's summary counts are its records'
+// status counts, and every record has a known status.
+func countsMatch(f FileFacts) bool {
+	c, s := f.Counts, f.Summary
+	return c.Outputs() == f.Records &&
+		c.Billable == s.Billable && c.NonBillable == s.NonBillable &&
+		c.Unjoined == s.Unjoined && c.Invalid == s.Invalid && c.Quarantined == s.Quarantined
+}
+
+// statusCounts counts records by status; unknown statuses are not counted,
+// so they show as Outputs() < len(records).
+func statusCounts(records []Record) Summary {
 	var c Summary
-	for _, r := range f.Records {
+	for _, r := range records {
 		switch r.Status {
 		case "BILLABLE":
 			c.Billable++
@@ -270,11 +327,7 @@ func countsMatch(f File) bool {
 			c.Invalid++
 		case "QUARANTINED_TIMESTAMP":
 			c.Quarantined++
-		default:
-			return false
 		}
 	}
-	s := f.Summary
-	return c.Billable == s.Billable && c.NonBillable == s.NonBillable &&
-		c.Unjoined == s.Unjoined && c.Invalid == s.Invalid && c.Quarantined == s.Quarantined
+	return c
 }
