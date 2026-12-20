@@ -948,3 +948,42 @@ a quantile within its bucket. Metrics only; nothing on the output path.
   allows (RESULTS.md).
 
 Nothing here touches output or checkpoints, so exactly-once is unaffected.
+
+## D-049 AWS deployment layout (phase 6)
+
+- **Decision.** One region, one VPC, one public subnet in a regular AZ.
+  - Two Graviton instances: infra (Kafka in KRaft mode, one broker; Redis) and app (3 workers, the live generator, the dashboard). All run as Docker containers, as the compose `app` profile does locally.
+  - 16 partitions, not the 256 HANDOFF.md 3.2 gives for load and AWS. The owner chose the minimal deployment: at 256 partitions, batches cut every T = 2 s would mean ~130 S3 PUTs/s (~$55/day) and 16× the files for Athena to read every 5 minutes. `-var partitions=256` restores the spec value.
+  - No NAT gateway. S3 and DynamoDB use free gateway endpoints. The Lambda (in the VPC, for Redis) reaches Athena and CloudWatch through interface endpoints, cheaper than a NAT.
+  - No inbound access; operations go through SSM. The dashboard port opens only to `admin_cidr`.
+  - The app instance is a t4g.large (8 GB). A t4g.medium ran out of memory after the 20K/s measurement: the 1 h window's state plus a rebalance's restores exceeded 4 GB (RESULTS.md, "On AWS"). The infra instance stays a t4g.medium. The total is ~$7/day while up.
+  - Images are built locally (arm64), shipped through the ops bucket and loaded at boot. There is no container registry, a service HANDOFF.md 1 does not list.
+- **Alternatives.** MSK and ElastiCache, rejected by HANDOFF.md 1 for cost. ECS or EKS, which add services the spec does not name.
+- **Exactly-once.** Unaffected. The workers run the same binary and configuration rules. They are fenced by the same DynamoDB conditional writes, and real S3 implements `If-None-Match: *`, which LocalStack stood in for. Range assignment, LogAppendTime topics and identical partition counts come from the same `create-topics.sh`.
+
+## D-050 Reconciliation over Athena (phase 6)
+
+- **Decision.** Facts and queries:
+  - The check now evaluates per-file facts: summary, status counts, record count and billable cost by day and campaign, plus the billable click_ids seen more than once.
+  - An S3 listing (`FactsOf`) or three Athena queries (`Athena.ReadFacts`) produce them. The Lambda uses Athena; the CLI takes `--source`.
+- **Table.** The Glue table declares only the columns reconciliation reads. Its partition key is `run_id`, projected with type injected, so there is no crawler or partition maintenance; every query names the run as a parameter.
+- **Consistency.** Redis is still read first.
+  - Each query is self-consistent.
+  - A file written between queries can appear in one and not another. Spend is compared only for files up to the applied marks, and those were written before the Redis read, so every query sees them.
+  - Spend rows for files the files query missed are ignored.
+- **Checks kept.** A file must have exactly one summary line, as `ParseFile` requires. The one check Athena cannot make is that the summary is the *last* line; the S3 path still makes it.
+- **Dependency.** `aws-lambda-go`, the standard Lambda runtime client; the alternative was hand-writing the runtime API loop. The Athena and CloudWatch clients are part of aws-sdk-go-v2 (HANDOFF.md 1).
+- **Also fixed.** With no endpoint (real AWS), `check.NewS3` built a client with no credentials, so the CLI and `rebuild-spend` had only ever worked against LocalStack. It now uses the default credential chain.
+- **Exactly-once.** Reconciliation only reads, so exactly-once is unaffected. A unit test derives the three queries' rows from real files and requires identical facts and results from both paths. On AWS the demo compares both paths on output held still.
+
+## D-051 rebuild-spend needs quiet traffic against real S3 (phase 6, open)
+
+- **Finding.** `rebuild-spend` (D-038) is correct but did not finish under live load on AWS.
+  - It WATCHes every partition's applied mark, re-reads the output, and commits only if no mark moved.
+  - Against real S3 at ~20K files an attempt takes ~2 s. Sixteen partitions each apply a batch every ~2 s, so every attempt lost and it gave up after 20.
+  - Against LocalStack the window was short enough to win.
+- **Decision for now.** The repair procedure pauses the traffic: stop the generator, wait for in-flight batches, rebuild, resume. The demo does this. Nothing in the system changes.
+- **Alternatives** (for the owner to choose):
+  - Narrow the window by listing only new keys per partition (`StartAfter`). This helps but does not remove the race at higher partition counts.
+  - Correct spend by an additive delta: read spend and marks atomically, compute S3 spend up to those marks, and `HINCRBY` the difference. Workers' increments are additive and idempotent per batch, so the correction commutes with them. This replaces HANDOFF.md 9's RENAME, so it needs the owner's approval. A rebuild after Redis *loss* would still use RENAME.
+- **Exactly-once.** Unaffected. The failing case writes nothing, and the paused-traffic repair is the existing tool.
