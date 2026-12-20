@@ -16,17 +16,45 @@ import (
 // Docker talks to the Docker Engine API over its unix socket (HANDOFF.md 8:
 // kill, pause and unpause workers; discovery by label).
 type Docker struct {
-	c *http.Client
+	c      *http.Client // requests, with a timeout
+	stream *http.Client // the event stream, without one
 }
 
 func NewDocker(socket string) *Docker {
-	return &Docker{c: &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", socket)
-		}},
+	t := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", socket)
 	}}
+	return &Docker{c: &http.Client{Timeout: 5 * time.Second, Transport: t},
+		stream: &http.Client{Transport: t}}
+}
+
+// Deaths calls f for every labelled container that exits, with its exit
+// code, until ctx ends (reconnecting if the stream breaks).
+func (d *Docker) Deaths(ctx context.Context, label string, f func(name, exitCode string)) {
+	filters, _ := json.Marshal(map[string][]string{"type": {"container"}, "event": {"die"}, "label": {label}})
+	for ctx.Err() == nil {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+			"http://docker/v1.43/events?filters="+url.QueryEscape(string(filters)), nil)
+		resp, err := d.stream.Do(req)
+		if err == nil {
+			dec := json.NewDecoder(resp.Body)
+			for {
+				var e struct {
+					Actor struct{ Attributes map[string]string }
+				}
+				if dec.Decode(&e) != nil {
+					break
+				}
+				f(e.Actor.Attributes["name"], e.Actor.Attributes["exitCode"])
+			}
+			resp.Body.Close()
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // Container is a worker container as discovery sees it.

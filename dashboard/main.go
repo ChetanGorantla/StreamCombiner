@@ -61,6 +61,9 @@ func main() {
 		}
 	}
 	go poller.Run(ctx)
+	if poller.static == nil {
+		go docker.Deaths(ctx, *label, poller.Died)
+	}
 
 	static, _ := fs.Sub(web, "web")
 	srv := &http.Server{Addr: *httpAddr, Handler: handler(poller, docker, rdb, *runID, *generator, static)}
