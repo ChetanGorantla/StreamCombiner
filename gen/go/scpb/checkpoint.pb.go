@@ -362,26 +362,32 @@ func (x *Snapshot) GetPendingInQuarantined() int64 {
 type Delta struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Everything Snapshot has for scalars, plus changes since the previous checkpoint.
-	Partition             int32              `protobuf:"varint,1,opt,name=partition,proto3" json:"partition,omitempty"`
-	BatchSeq              int64              `protobuf:"varint,2,opt,name=batch_seq,json=batchSeq,proto3" json:"batch_seq,omitempty"`
-	NextImpOffset         int64              `protobuf:"varint,3,opt,name=next_imp_offset,json=nextImpOffset,proto3" json:"next_imp_offset,omitempty"`
-	NextClickOffset       int64              `protobuf:"varint,4,opt,name=next_click_offset,json=nextClickOffset,proto3" json:"next_click_offset,omitempty"`
-	MaxImpTime            int64              `protobuf:"varint,5,opt,name=max_imp_time,json=maxImpTime,proto3" json:"max_imp_time,omitempty"`
-	MaxClickTime          int64              `protobuf:"varint,6,opt,name=max_click_time,json=maxClickTime,proto3" json:"max_click_time,omitempty"`
-	ImpFrontier           int64              `protobuf:"varint,7,opt,name=imp_frontier,json=impFrontier,proto3" json:"imp_frontier,omitempty"` // bins older than frontier were evicted
-	ClickFrontier         int64              `protobuf:"varint,8,opt,name=click_frontier,json=clickFrontier,proto3" json:"click_frontier,omitempty"`
-	Inserted              []*ImpressionEntry `protobuf:"bytes,9,rep,name=inserted,proto3" json:"inserted,omitempty"`
-	NewlyBilled           [][]byte           `protobuf:"bytes,10,rep,name=newly_billed,json=newlyBilled,proto3" json:"newly_billed,omitempty"` // impressions inserted earlier, billed since
-	ParkedAdded           []*ParkedEntry     `protobuf:"bytes,11,rep,name=parked_added,json=parkedAdded,proto3" json:"parked_added,omitempty"`
-	ParkedRemovedClickIds [][]byte           `protobuf:"bytes,12,rep,name=parked_removed_click_ids,json=parkedRemovedClickIds,proto3" json:"parked_removed_click_ids,omitempty"` // joined or expired
-	CodeVersion           string             `protobuf:"bytes,13,opt,name=code_version,json=codeVersion,proto3" json:"code_version,omitempty"`
-	CoverStartImpOffset   int64              `protobuf:"varint,14,opt,name=cover_start_imp_offset,json=coverStartImpOffset,proto3" json:"cover_start_imp_offset,omitempty"`
-	CoverStartClickOffset int64              `protobuf:"varint,15,opt,name=cover_start_click_offset,json=coverStartClickOffset,proto3" json:"cover_start_click_offset,omitempty"`
+	Partition       int32              `protobuf:"varint,1,opt,name=partition,proto3" json:"partition,omitempty"`
+	BatchSeq        int64              `protobuf:"varint,2,opt,name=batch_seq,json=batchSeq,proto3" json:"batch_seq,omitempty"`
+	NextImpOffset   int64              `protobuf:"varint,3,opt,name=next_imp_offset,json=nextImpOffset,proto3" json:"next_imp_offset,omitempty"`
+	NextClickOffset int64              `protobuf:"varint,4,opt,name=next_click_offset,json=nextClickOffset,proto3" json:"next_click_offset,omitempty"`
+	MaxImpTime      int64              `protobuf:"varint,5,opt,name=max_imp_time,json=maxImpTime,proto3" json:"max_imp_time,omitempty"`
+	MaxClickTime    int64              `protobuf:"varint,6,opt,name=max_click_time,json=maxClickTime,proto3" json:"max_click_time,omitempty"`
+	ImpFrontier     int64              `protobuf:"varint,7,opt,name=imp_frontier,json=impFrontier,proto3" json:"imp_frontier,omitempty"` // bins older than frontier were evicted
+	ClickFrontier   int64              `protobuf:"varint,8,opt,name=click_frontier,json=clickFrontier,proto3" json:"click_frontier,omitempty"`
+	Inserted        []*ImpressionEntry `protobuf:"bytes,9,rep,name=inserted,proto3" json:"inserted,omitempty"`
+	NewlyBilled     [][]byte           `protobuf:"bytes,10,rep,name=newly_billed,json=newlyBilled,proto3" json:"newly_billed,omitempty"` // impressions inserted earlier, billed since
+	ParkedAdded     []*ParkedEntry     `protobuf:"bytes,11,rep,name=parked_added,json=parkedAdded,proto3" json:"parked_added,omitempty"`
+	// Unused: click ids are not unique (a click can be delivered twice), so
+	// removals are named by click offset (field 20). docs/DECISIONS.md D-044.
+	ParkedRemovedClickIds [][]byte `protobuf:"bytes,12,rep,name=parked_removed_click_ids,json=parkedRemovedClickIds,proto3" json:"parked_removed_click_ids,omitempty"`
+	CodeVersion           string   `protobuf:"bytes,13,opt,name=code_version,json=codeVersion,proto3" json:"code_version,omitempty"`
+	CoverStartImpOffset   int64    `protobuf:"varint,14,opt,name=cover_start_imp_offset,json=coverStartImpOffset,proto3" json:"cover_start_imp_offset,omitempty"`
+	CoverStartClickOffset int64    `protobuf:"varint,15,opt,name=cover_start_click_offset,json=coverStartClickOffset,proto3" json:"cover_start_click_offset,omitempty"`
 	// As in Snapshot (D-009).
 	PendingInImpressions int64 `protobuf:"varint,16,opt,name=pending_in_impressions,json=pendingInImpressions,proto3" json:"pending_in_impressions,omitempty"`
 	PendingInClicks      int64 `protobuf:"varint,17,opt,name=pending_in_clicks,json=pendingInClicks,proto3" json:"pending_in_clicks,omitempty"`
 	PendingInHeartbeats  int64 `protobuf:"varint,18,opt,name=pending_in_heartbeats,json=pendingInHeartbeats,proto3" json:"pending_in_heartbeats,omitempty"`
 	PendingInQuarantined int64 `protobuf:"varint,19,opt,name=pending_in_quarantined,json=pendingInQuarantined,proto3" json:"pending_in_quarantined,omitempty"`
+	// Parked clicks that were in the previous checkpoint and have since been
+	// joined, by click offset (unique per partition). Expired clicks are not
+	// listed: click_frontier removes them.
+	ParkedRemovedOffsets []int64 `protobuf:"varint,20,rep,packed,name=parked_removed_offsets,json=parkedRemovedOffsets,proto3" json:"parked_removed_offsets,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -549,6 +555,13 @@ func (x *Delta) GetPendingInQuarantined() int64 {
 	return 0
 }
 
+func (x *Delta) GetParkedRemovedOffsets() []int64 {
+	if x != nil {
+		return x.ParkedRemovedOffsets
+	}
+	return nil
+}
+
 type Manifest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SnapshotKey   string                 `protobuf:"bytes,1,opt,name=snapshot_key,json=snapshotKey,proto3" json:"snapshot_key,omitempty"`
@@ -648,7 +661,7 @@ const file_checkpoint_proto_rawDesc = "" +
 	"\x16pending_in_impressions\x18\x0f \x01(\x03R\x14pendingInImpressions\x12*\n" +
 	"\x11pending_in_clicks\x18\x10 \x01(\x03R\x0fpendingInClicks\x122\n" +
 	"\x15pending_in_heartbeats\x18\x11 \x01(\x03R\x13pendingInHeartbeats\x124\n" +
-	"\x16pending_in_quarantined\x18\x12 \x01(\x03R\x14pendingInQuarantined\"\xde\x06\n" +
+	"\x16pending_in_quarantined\x18\x12 \x01(\x03R\x14pendingInQuarantined\"\x94\a\n" +
 	"\x05Delta\x12\x1c\n" +
 	"\tpartition\x18\x01 \x01(\x05R\tpartition\x12\x1b\n" +
 	"\tbatch_seq\x18\x02 \x01(\x03R\bbatchSeq\x12&\n" +
@@ -670,7 +683,8 @@ const file_checkpoint_proto_rawDesc = "" +
 	"\x16pending_in_impressions\x18\x10 \x01(\x03R\x14pendingInImpressions\x12*\n" +
 	"\x11pending_in_clicks\x18\x11 \x01(\x03R\x0fpendingInClicks\x122\n" +
 	"\x15pending_in_heartbeats\x18\x12 \x01(\x03R\x13pendingInHeartbeats\x124\n" +
-	"\x16pending_in_quarantined\x18\x13 \x01(\x03R\x14pendingInQuarantined\"i\n" +
+	"\x16pending_in_quarantined\x18\x13 \x01(\x03R\x14pendingInQuarantined\x124\n" +
+	"\x16parked_removed_offsets\x18\x14 \x03(\x03R\x14parkedRemovedOffsets\"i\n" +
 	"\bManifest\x12!\n" +
 	"\fsnapshot_key\x18\x01 \x01(\tR\vsnapshotKey\x12\x1d\n" +
 	"\n" +

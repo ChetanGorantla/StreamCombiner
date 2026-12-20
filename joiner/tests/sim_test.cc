@@ -31,6 +31,7 @@ int NumTrials() {
 }
 
 // Three batching regimes so both cut rules fire often and rarely.
+// Delta chains of length 3, unbounded, and 1 (snapshots only).
 Config SimConfig(int variant) {
   Config c = TestConfig();
   c.checkpoint_every_batches = 3;
@@ -38,18 +39,52 @@ Config SimConfig(int variant) {
     case 0:
       c.batch_max_records = 64;
       c.batch_max_event_span_ms = 2'000;
+      c.full_snapshot_every_checkpoints = 4;
       break;
     case 1:
       c.batch_max_records = 500;
       c.batch_max_event_span_ms = 500;
+      c.full_snapshot_every_checkpoints = 1'000'000;
       break;
     default:
       c.batch_max_records = 7;
       c.batch_max_event_span_ms = 10'000;
+      c.full_snapshot_every_checkpoints = 1;
       break;
   }
   return c;
 }
+
+// A core's checkpoint chain as a restore would load it, through bytes.
+class Chain {
+ public:
+  void Add(const Checkpoint& c) {
+    if (c.is_snapshot()) {
+      snapshot_ = c.snapshot().SerializeAsString();
+      deltas_.clear();
+    } else {
+      deltas_.push_back(c.delta().SerializeAsString());
+    }
+  }
+  bool empty() const { return snapshot_.empty(); }
+  size_t deltas() const { return deltas_.size(); }
+
+  absl::StatusOr<PartitionCore> Restore(const Config& cfg) const {
+    Snapshot s;
+    if (!s.ParseFromString(snapshot_)) return absl::DataLossError("snapshot");
+    std::vector<Delta> ds(deltas_.size());
+    for (size_t i = 0; i < ds.size(); ++i) {
+      if (!ds[i].ParseFromString(deltas_[i])) {
+        return absl::DataLossError("delta");
+      }
+    }
+    return PartitionCore::FromSnapshot(0, cfg, s, ds);
+  }
+
+ private:
+  std::string snapshot_;
+  std::vector<std::string> deltas_;
+};
 
 struct Dataset {
   Config cfg;
@@ -202,6 +237,7 @@ TEST(SimTest, CrashInvariance) {
     crashes.erase(std::unique(crashes.begin(), crashes.end()), crashes.end());
 
     auto core = std::make_unique<PartitionCore>(0, ds.cfg);
+    Chain chain;  // the current core's checkpoints
     std::vector<Batch> out;
     size_t next_crash = 0;
     bool eof = false;
@@ -211,23 +247,31 @@ TEST(SimTest, CrashInvariance) {
               ? crashes[next_crash] + 1 - static_cast<int>(out.size())
               : PartitionCore::kUnlimited;
       ASSERT_GE(limit, 1);
+      const size_t before = out.size();
       core->Run(&out, limit);
+      for (size_t i = before; i < out.size(); ++i) {
+        if (out[i].checkpoint) chain.Add(*out[i].checkpoint);
+      }
 
       if (next_crash < crashes.size() &&
           static_cast<int>(out.size()) == crashes[next_crash] + 1) {
-        // Checkpoint at this boundary, through bytes, then discard the core
-        // along with everything it had buffered.
+        // Checkpoint at this boundary (a snapshot or the next delta), then
+        // discard the core along with everything it had buffered and
+        // restore from the chain, through bytes.
         ASSERT_TRUE(core->AtBatchBoundary());
-        const std::string bytes = core->MakeSnapshot().SerializeAsString();
+        const std::string live = core->MakeSnapshot().SerializeAsString();
+        // As the router does for drain, a boundary that already carries
+        // a checkpoint gets no second one.
+        if (!out.back().checkpoint) chain.Add(core->TakeCheckpoint());
         core.reset();
-        Snapshot snap;
-        ASSERT_TRUE(snap.ParseFromString(bytes));
-        auto restored = PartitionCore::FromSnapshot(0, ds.cfg, snap);
+        auto restored = chain.Restore(ds.cfg);
         ASSERT_TRUE(restored.ok()) << restored.status();
         core = std::make_unique<PartitionCore>(std::move(*restored));
+        chain = Chain();  // the new core starts its own chain
         // Restored state re-encodes to the same canonical bytes.
-        ASSERT_EQ(core->MakeSnapshot().SerializeAsString(), bytes);
-        feeder.Rewind(snap.next_imp_offset(), snap.next_click_offset());
+        ASSERT_EQ(core->MakeSnapshot().SerializeAsString(), live);
+        feeder.Rewind(core->shard().next_offset(Topic::kImpressions),
+                      core->shard().next_offset(Topic::kClicks));
         eof = false;
         ++next_crash;
         ++total_crashes;
@@ -336,28 +380,60 @@ TEST(SimTest, ConservationAndBilling) {
   }
 }
 
-// Every checkpoint the core attaches (every K batches) restores to a state
-// that re-encodes identically, and continuing from it reproduces the rest.
-TEST(SimTest, AttachedCheckpointsRestoreExactly) {
-  for (int d = 0; d < 3; ++d) {
-    const Dataset& ds = Datasets()[d];
+// restore(snapshot + deltas) == live state (HANDOFF.md 4.8, 10.1), for
+// every dataset: at each checkpoint the core attaches (every K batches),
+// the chain so far restores to exactly the live state at that boundary.
+TEST(SimTest, CheckpointChainsRestoreTheLiveState) {
+  size_t longest = 0;
+  for (const Dataset& ds : Datasets()) {
+    const SimStreams& s = ds.streams;
+    PartitionCore core(0, ds.cfg);
+    Chain chain;
     int checked = 0;
-    for (size_t i = 0; i < ds.reference.size(); ++i) {
-      const Batch& b = ds.reference[i];
-      if (!b.checkpoint) continue;
-      ASSERT_EQ(b.batch_seq % ds.cfg.checkpoint_every_batches,
-                ds.cfg.checkpoint_every_batches - 1);
-      auto core = PartitionCore::FromSnapshot(0, ds.cfg, *b.checkpoint);
-      ASSERT_TRUE(core.ok()) << core.status();
-      EXPECT_EQ(core->MakeSnapshot().SerializeAsString(),
-                b.checkpoint->SerializeAsString());
-      EXPECT_EQ(b.checkpoint->batch_seq(), b.batch_seq + 1);
-      EXPECT_EQ(b.checkpoint->next_imp_offset(), b.end_offsets[kImp]);
-      EXPECT_EQ(b.checkpoint->next_click_offset(), b.end_offsets[kClk]);
-      ++checked;
+    int deltas = 0;
+    std::vector<Batch> out;
+    // One record at a time, cutting one batch per Run(): the core is at
+    // each attached checkpoint's boundary when Run returns.
+    auto run = [&]() {
+      while (core.Run(&out, 1) == 1) {
+        const Batch& b = out.back();
+        if (!b.checkpoint) continue;
+        ASSERT_EQ(b.batch_seq % ds.cfg.checkpoint_every_batches,
+                  ds.cfg.checkpoint_every_batches - 1);
+        ASSERT_EQ(b.checkpoint->batch_seq(), b.batch_seq + 1);
+        chain.Add(*b.checkpoint);
+        deltas += b.checkpoint->is_snapshot() ? 0 : 1;
+        longest = std::max(longest, chain.deltas());
+        auto restored = chain.Restore(ds.cfg);
+        ASSERT_TRUE(restored.ok()) << restored.status();
+        ASSERT_EQ(restored->MakeSnapshot().SerializeAsString(),
+                  core.MakeSnapshot().SerializeAsString())
+            << "batch " << b.batch_seq;
+        EXPECT_EQ(restored->shard().next_offset(Topic::kImpressions),
+                  b.end_offsets[kImp]);
+        EXPECT_EQ(restored->shard().next_offset(Topic::kClicks),
+                  b.end_offsets[kClk]);
+        ++checked;
+      }
+    };
+    size_t i = 0;
+    size_t j = 0;
+    while (i < s.impressions.size() || j < s.clicks.size()) {
+      const bool take_imp =
+          j == s.clicks.size() ||
+          (i < s.impressions.size() &&
+           s.impressions[i].broker_time_ms <= s.clicks[j].broker_time_ms);
+      core.Push(take_imp ? s.impressions[i++] : s.clicks[j++]);
+      run();
     }
+    core.MarkEndOfInput(Topic::kImpressions);
+    core.MarkEndOfInput(Topic::kClicks);
+    run();
     EXPECT_GT(checked, 3);
+    if (ds.cfg.full_snapshot_every_checkpoints > 1) EXPECT_GT(deltas, 0);
+    EXPECT_EQ(RenderBatches(out, ds.cfg), ds.rendered);
   }
+  EXPECT_GT(longest, 10u);  // the unbounded variant builds long chains
 }
 
 }  // namespace

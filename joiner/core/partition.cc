@@ -30,16 +30,20 @@ PartitionCore::PartitionCore(int32_t partition, const Config& cfg)
 }
 
 absl::StatusOr<PartitionCore> PartitionCore::FromSnapshot(
-    int32_t partition, const Config& cfg, const Snapshot& snapshot) {
+    int32_t partition, const Config& cfg, const Snapshot& snapshot,
+    absl::Span<const Delta> deltas) {
   if (absl::Status s = ValidateConfig(cfg); !s.ok()) return s;
   PartitionCore core(partition, cfg);
-  if (absl::Status s = CheckpointCodec::DecodeSnapshot(snapshot, &core.shard_,
-                                                       &core.batcher_);
+  if (absl::Status s = CheckpointCodec::Restore(snapshot, deltas, &core.shard_,
+                                                &core.batcher_);
       !s.ok()) {
     return s;
   }
-  core.pushed_next_ = {snapshot.next_imp_offset(),
-                       snapshot.next_click_offset()};
+  core.pushed_next_ = {core.shard_.next_offset(Topic::kImpressions),
+                       core.shard_.next_offset(Topic::kClicks)};
+  // Changes before the restored boundary are in the chain already; the
+  // next checkpoint is a full snapshot anyway (checkpoints_taken_ == 0).
+  core.shard_.ClearCheckpointChanges();
   return core;
 }
 
@@ -67,12 +71,26 @@ int PartitionCore::Run(std::vector<Batch>* out, int max_batches) {
     Batch b = batcher_.Cut(next, static_cast<int64_t>(shard_.parked_clicks()));
     if (b.batch_seq % cfg_.checkpoint_every_batches ==
         cfg_.checkpoint_every_batches - 1) {
-      b.checkpoint = MakeSnapshot();
+      b.checkpoint = TakeCheckpoint();
     }
     out->push_back(std::move(b));
     ++cut;
   }
   return cut;
+}
+
+Checkpoint PartitionCore::TakeCheckpoint() {
+  assert(AtBatchBoundary());
+  Checkpoint c;
+  if (checkpoints_taken_ % cfg_.full_snapshot_every_checkpoints == 0) {
+    c.data =
+        CheckpointCodec::EncodeSnapshot(shard_, batcher_, cfg_.code_version);
+  } else {
+    c.data = CheckpointCodec::EncodeDelta(shard_, batcher_, cfg_.code_version);
+  }
+  ++checkpoints_taken_;
+  shard_.ClearCheckpointChanges();
+  return c;
 }
 
 Snapshot PartitionCore::MakeSnapshot() const {

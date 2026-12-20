@@ -73,6 +73,7 @@ void Shard::ProcessImpression(const InRecord& r, std::vector<OutRecord>* out) {
       out->push_back(Join(
           ClickInfo{c.click_id, r.impression_id, c.event_time_ms, c.offset},
           imp));
+      changes_.unparked.push_back(Unparked{c.offset, c.event_time_ms});
     }
     parked_count_ -= it->second.size();
     parked_.erase(it);
@@ -89,6 +90,7 @@ void Shard::ProcessImpression(const InRecord& r, std::vector<OutRecord>* out) {
                          EraseImpressions(ids);
                        })) {
     impressions_.emplace(r.impression_id, imp);
+    changes_.inserted.push_back(r.impression_id);
   } else {
     ++stats_.impressions_not_stored;
   }
@@ -100,6 +102,9 @@ void Shard::ProcessClick(const InRecord& r, std::vector<OutRecord>* out) {
 
   if (auto it = impressions_.find(r.impression_id); it != impressions_.end()) {
     out->push_back(Join(c, it->second));
+    if (out->back().status == Status::kBillable) {
+      changes_.billed.push_back(r.impression_id);
+    }
     return;
   }
   if (SatAdd(r.event_time_ms, cfg_.grace_ms) <= imp_wm()) {
@@ -122,6 +127,29 @@ void Shard::ProcessClick(const InRecord& r, std::vector<OutRecord>* out) {
   parked_[r.impression_id].push_back(
       ParkedClick{r.click_id, r.event_time_ms, r.offset});
   ++parked_count_;
+  changes_.parked.emplace_back(r.impression_id, r.offset);
+}
+
+size_t Shard::StateBytes() const {
+  size_t n = impressions_.capacity() *
+             (sizeof(decltype(impressions_)::value_type) + 1);
+  n += parked_.capacity() * (sizeof(decltype(parked_)::value_type) + 1);
+  for (const auto& [imp_id, clicks] : parked_) {
+    if (clicks.size() > 2) n += clicks.capacity() * sizeof(ParkedClick);
+  }
+  n += imp_bins_.allocated_bytes() + click_bins_.allocated_bytes();
+  n += changes_.inserted.capacity() * sizeof(Id128) +
+       changes_.billed.capacity() * sizeof(Id128) +
+       changes_.parked.capacity() * sizeof(changes_.parked[0]) +
+       changes_.unparked.capacity() * sizeof(Unparked);
+  return n;
+}
+
+void Shard::ClearCheckpointChanges() {
+  changes_.inserted.clear();
+  changes_.billed.clear();
+  changes_.parked.clear();
+  changes_.unparked.clear();
 }
 
 OutRecord Shard::Join(const ClickInfo& c, StoredImpression& imp) const {

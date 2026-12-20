@@ -49,6 +49,14 @@ class TimeBins {
   bool initialized() const { return frontier_ != kNoFrontier; }
   int64_t frontier_bin() const { return frontier_; }
 
+  // Heap bytes held: the slot array and every slot's capacity (kept after
+  // eviction, so this is the high-water mark per slot).
+  size_t allocated_bytes() const {
+    size_t n = slots_.capacity() * sizeof(std::vector<T>);
+    for (const std::vector<T>& s : slots_) n += s.capacity() * sizeof(T);
+    return n;
+  }
+
   // Sets the frontier so the window ends at `newest_bin`, admitting records
   // up to one ring-length older. Precondition: !initialized().
   // The frontier never goes below the lowest bin whose start time is

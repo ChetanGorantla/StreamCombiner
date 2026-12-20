@@ -22,21 +22,46 @@ CheckpointStore::CheckpointStore(ObjectStore* objects, PartitionTable* table,
       code_version_(std::move(code_version)) {}
 
 absl::StatusOr<std::string> CheckpointStore::WriteObjects(int64_t gen,
-                                                          const Snapshot& s) {
-  const std::string prefix =
-      CheckpointPrefix(run_id_, s.partition(), gen, s.batch_seq());
-  Manifest m;
-  m.set_snapshot_key(prefix + "snapshot.pb");
-  m.set_batch_seq(s.batch_seq());
-  const std::string manifest_key = prefix + "manifest.pb";
-  if (absl::Status st = objects_->Put(m.snapshot_key(), s.SerializeAsString());
-      !st.ok()) {
-    return st;
+                                                          const Checkpoint& c) {
+  const int32_t p =
+      c.is_snapshot() ? c.snapshot().partition() : c.delta().partition();
+  const std::string prefix = CheckpointPrefix(run_id_, p, gen, c.batch_seq());
+  Chain chain;
+  std::string object_key;
+  if (c.is_snapshot()) {
+    chain = Chain{gen, prefix + "snapshot.pb", {}};
+    object_key = chain.snapshot_key;
+  } else {
+    {
+      absl::MutexLock l(mu_);
+      auto it = chains_.find(p);
+      if (it == chains_.end() || it->second.gen != gen) {
+        return absl::InternalError(absl::StrCat(
+            "delta for p", p, " gen ", gen, " at batch_seq ", c.batch_seq(),
+            it == chains_.end() ? std::string(" has no snapshot to extend")
+                                : absl::StrCat(" would extend gen ",
+                                               it->second.gen, "'s chain")));
+      }
+      chain = it->second;
+    }
+    object_key = prefix + "delta.pb";
+    chain.delta_keys.push_back(object_key);
   }
+  const std::string bytes = c.is_snapshot() ? c.snapshot().SerializeAsString()
+                                            : c.delta().SerializeAsString();
+  if (absl::Status st = objects_->Put(object_key, bytes); !st.ok()) return st;
+
+  Manifest m;
+  m.set_snapshot_key(chain.snapshot_key);
+  for (const std::string& k : chain.delta_keys) m.add_delta_keys(k);
+  m.set_batch_seq(c.batch_seq());
+  const std::string manifest_key = prefix + "manifest.pb";
   if (absl::Status st = objects_->Put(manifest_key, m.SerializeAsString());
       !st.ok()) {
     return st;
   }
+  absl::MutexLock l(mu_);
+  chains_[p] = std::move(chain);
   return manifest_key;
 }
 
@@ -47,9 +72,9 @@ absl::Status CheckpointStore::CommitPointer(int32_t partition, int64_t gen,
                                code_version_);
 }
 
-absl::StatusOr<std::optional<Snapshot>> CheckpointStore::Load(
+absl::StatusOr<std::optional<StoredCheckpoint>> CheckpointStore::Load(
     const PartitionClaim& claim) {
-  if (!claim.manifest_key) return std::optional<Snapshot>();
+  if (!claim.manifest_key) return std::optional<StoredCheckpoint>();
   absl::StatusOr<std::string> mbytes = objects_->Get(*claim.manifest_key);
   if (!mbytes.ok()) return mbytes.status();
   Manifest m;
@@ -57,17 +82,22 @@ absl::StatusOr<std::optional<Snapshot>> CheckpointStore::Load(
     return absl::DataLossError(
         absl::StrCat("unparsable manifest ", *claim.manifest_key));
   }
-  if (!m.delta_keys().empty()) {
-    return absl::UnimplementedError("delta checkpoints arrive in phase 5");
-  }
+  StoredCheckpoint c;
   absl::StatusOr<std::string> sbytes = objects_->Get(m.snapshot_key());
   if (!sbytes.ok()) return sbytes.status();
-  Snapshot s;
-  if (!s.ParseFromString(*sbytes)) {
+  if (!c.snapshot.ParseFromString(*sbytes)) {
     return absl::DataLossError(
         absl::StrCat("unparsable snapshot ", m.snapshot_key()));
   }
-  return std::optional<Snapshot>(std::move(s));
+  c.deltas.reserve(static_cast<size_t>(m.delta_keys_size()));
+  for (const std::string& key : m.delta_keys()) {
+    absl::StatusOr<std::string> dbytes = objects_->Get(key);
+    if (!dbytes.ok()) return dbytes.status();
+    if (!c.deltas.emplace_back().ParseFromString(*dbytes)) {
+      return absl::DataLossError(absl::StrCat("unparsable delta ", key));
+    }
+  }
+  return std::optional<StoredCheckpoint>(std::move(c));
 }
 
 }  // namespace streamcombiner::io
