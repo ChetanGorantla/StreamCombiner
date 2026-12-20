@@ -116,7 +116,7 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
       FailPartition(p, "claim: " + claim.status().ToString());
       continue;
     }
-    const absl::StatusOr<std::optional<Snapshot>> snap =
+    const absl::StatusOr<std::optional<StoredCheckpoint>> snap =
         RetryTransient(absl::StrCat("load checkpoint p", p),
                        [&] { return checkpoints_->Load(*claim); });
     if (!snap.ok()) {
@@ -125,8 +125,8 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
     }
     std::optional<PartitionCore> core;
     if (*snap) {
-      absl::StatusOr<PartitionCore> restored =
-          PartitionCore::FromSnapshot(p, cfg_.core, **snap);
+      absl::StatusOr<PartitionCore> restored = PartitionCore::FromSnapshot(
+          p, cfg_.core, (*snap)->snapshot, (*snap)->deltas);
       if (!restored.ok()) {
         FailPartition(p, "restore: " + restored.status().ToString());
         continue;

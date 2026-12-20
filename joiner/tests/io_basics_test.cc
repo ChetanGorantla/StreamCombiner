@@ -115,7 +115,7 @@ Batch CheckpointedBatch(const Config& cfg) {
   EXPECT_FALSE(out.empty());
   for (Batch& b : out) {
     if (b.has_file()) {
-      b.checkpoint = core.MakeSnapshot();  // any valid snapshot will do
+      b.checkpoint = core.TakeCheckpoint();  // a core's first: a snapshot
       return b;
     }
   }
@@ -158,7 +158,70 @@ TEST(WriterTest, WritesFileThenCheckpointObjectsThenPointer) {
   auto loaded = ckpt.Load(*table.Claim(3));
   ASSERT_TRUE(loaded.ok()) << loaded.status();
   ASSERT_TRUE(loaded->has_value());
-  EXPECT_EQ((*loaded)->SerializeAsString(), b.checkpoint->SerializeAsString());
+  EXPECT_EQ((*loaded)->snapshot.SerializeAsString(),
+            b.checkpoint->snapshot().SerializeAsString());
+  EXPECT_TRUE((*loaded)->deltas.empty());
+}
+
+// A snapshot starts a chain; each delta's manifest lists the snapshot and
+// every delta so far, and Load returns them in order. A delta is never
+// appended to a chain another generation started (HANDOFF.md 12).
+TEST(CheckpointStoreTest, ManifestsListTheChainOfOneGeneration) {
+  Config cfg = TestConfig();
+  cfg.batch_max_records = 1;  // every record cuts: always at a boundary
+  cfg.checkpoint_every_batches = 1'000'000;
+  cfg.full_snapshot_every_checkpoints = 1000;
+  PartitionCore core(3, cfg);
+  std::vector<Checkpoint> chain;
+  int64_t t = 1'000;
+  for (int64_t i = 0; i < 3; ++i, t += 1'000) {
+    core.Push(Imp(i, Id(100 + static_cast<uint64_t>(i)), t));
+    core.Push(Clk(i, Id(900 + static_cast<uint64_t>(i)), Id(100), t + 10));
+    std::vector<Batch> out;
+    core.Run(&out);
+    ASSERT_TRUE(core.AtBatchBoundary());
+    chain.push_back(core.TakeCheckpoint());
+  }
+  ASSERT_TRUE(chain[0].is_snapshot());
+  ASSERT_FALSE(chain[1].is_snapshot());
+
+  FakeObjectStore s3;
+  FakePartitionTable table;
+  io::CheckpointStore ckpt(&s3, &table, "R", "test");
+  // A delta with no snapshot before it, or of another generation, is refused.
+  EXPECT_TRUE(absl::IsInternal(ckpt.WriteObjects(2, chain[1]).status()));
+  ASSERT_TRUE(ckpt.WriteObjects(2, chain[0]).ok());
+  EXPECT_TRUE(absl::IsInternal(ckpt.WriteObjects(3, chain[1]).status()));
+  ASSERT_TRUE(ckpt.WriteObjects(2, chain[1]).ok());
+  const absl::StatusOr<std::string> last = ckpt.WriteObjects(2, chain[2]);
+  ASSERT_TRUE(last.ok()) << last.status();
+
+  Manifest m;
+  ASSERT_TRUE(m.ParseFromString(s3.objects.at(*last)));
+  EXPECT_EQ(
+      m.snapshot_key(),
+      io::CheckpointPrefix("R", 3, 2, chain[0].batch_seq()) + "snapshot.pb");
+  ASSERT_EQ(m.delta_keys_size(), 2);
+  EXPECT_EQ(m.delta_keys(1),
+            io::CheckpointPrefix("R", 3, 2, chain[2].batch_seq()) + "delta.pb");
+
+  io::PartitionClaim claim;
+  claim.generation = 2;
+  claim.manifest_key = *last;
+  auto loaded = ckpt.Load(claim);
+  ASSERT_TRUE(loaded.ok()) << loaded.status();
+  ASSERT_TRUE(loaded->has_value());
+  ASSERT_EQ((*loaded)->deltas.size(), 2u);
+  auto restored = PartitionCore::FromSnapshot(3, cfg, (*loaded)->snapshot,
+                                              (*loaded)->deltas);
+  ASSERT_TRUE(restored.ok()) << restored.status();
+  EXPECT_EQ(restored->MakeSnapshot().SerializeAsString(),
+            core.MakeSnapshot().SerializeAsString());
+
+  // A new snapshot (a new owner's first checkpoint) starts a new chain.
+  PartitionCore next(3, cfg);
+  ASSERT_TRUE(ckpt.WriteObjects(4, next.TakeCheckpoint()).ok());
+  EXPECT_TRUE(absl::IsInternal(ckpt.WriteObjects(2, chain[2]).status()));
 }
 
 TEST(WriterTest, ReplayOfIdenticalBytesIsFineDifferentBytesAreDetected) {

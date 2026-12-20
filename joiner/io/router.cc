@@ -156,7 +156,7 @@ Router::PassResult Router::RunSlot(
   result.hit_limit = !draining && cut == limit;
   if (draining && cut == 1) {
     Batch& last = batches.back();
-    if (!last.checkpoint) last.checkpoint = s->core.MakeSnapshot();
+    if (!last.checkpoint) last.checkpoint = s->core.TakeCheckpoint();
     result.drained = true;
     spdlog::info("drained p{} at batch_seq={} offsets imp={} click={}", p,
                  last.batch_seq + 1, last.end_offsets[0], last.end_offsets[1]);

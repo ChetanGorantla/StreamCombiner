@@ -1,5 +1,6 @@
-// HANDOFF.md 10.1: checkpoint codec round trip, restore == live state, and
-// rejection of malformed snapshots. (Deltas arrive in phase 5.)
+// HANDOFF.md 10.1: checkpoint codec round trip, restore == live state
+// (from a snapshot and from snapshot + deltas), and rejection of malformed
+// snapshots and chains.
 #include "core/checkpoint_codec.h"
 
 #include <array>
@@ -208,6 +209,154 @@ TEST(CheckpointCodecTest, PushIgnoresAlreadyProcessedOffsets) {
       Hb(Topic::kClicks, core.shard().next_offset(Topic::kClicks), 800'000)));
   EXPECT_FALSE(restored->Push(
       Hb(Topic::kClicks, core.shard().next_offset(Topic::kClicks), 800'000)));
+}
+
+// ---- Deltas ---------------------------------------------------------------
+
+// Cuts after every record and never checkpoints on its own, so a test takes
+// each checkpoint exactly where it wants one.
+Config DeltaTestConfig() {
+  Config cfg = TestConfig();
+  cfg.batch_max_records = 1;
+  cfg.checkpoint_every_batches = 1'000'000;
+  cfg.full_snapshot_every_checkpoints = 1'000;
+  return cfg;
+}
+
+// A live core plus its chain; Check() takes the next checkpoint and
+// verifies the chain restores to exactly the live state.
+class ChainHarness {
+ public:
+  ChainHarness() : cfg_(DeltaTestConfig()), core_(0, cfg_) {}
+
+  void Add(const InRecord& r) {
+    script_.Add(r);
+    core_.Push(r);
+    std::vector<Batch> out;
+    core_.Run(&out);
+  }
+  Script& script() { return script_; }
+
+  const Checkpoint& Check() {
+    EXPECT_TRUE(core_.AtBatchBoundary());
+    chain_.push_back(core_.TakeCheckpoint());
+    Snapshot snap;
+    std::vector<Delta> deltas;
+    for (const Checkpoint& c : chain_) {
+      if (c.is_snapshot()) {
+        snap = c.snapshot();
+        deltas.clear();
+      } else {
+        deltas.push_back(c.delta());
+      }
+    }
+    auto restored = PartitionCore::FromSnapshot(0, cfg_, snap, deltas);
+    EXPECT_TRUE(restored.ok()) << restored.status();
+    if (restored.ok()) {
+      EXPECT_EQ(restored->MakeSnapshot().SerializeAsString(),
+                core_.MakeSnapshot().SerializeAsString());
+    }
+    return chain_.back();
+  }
+  const std::vector<Checkpoint>& chain() const { return chain_; }
+  const Config& cfg() const { return cfg_; }
+
+ private:
+  Config cfg_;
+  PartitionCore core_;
+  Script script_;
+  std::vector<Checkpoint> chain_;
+};
+
+TEST(CheckpointDeltaTest, ChainRestoresJoinsBillingEvictionAndReinsertion) {
+  ChainHarness h;
+  Script& s = h.script();
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 1'000));
+  h.Add(Hb(Topic::kClicks, s.NextClk(), 1'000));
+  h.Add(Imp(s.NextImp(), Id(1), 1'000));
+  // The same click sent twice: two parked clicks with one click id.
+  const int64_t dup1 = s.NextClk();
+  h.Add(Clk(dup1, Id(21), Id(50), 2'000));
+  h.Add(Clk(s.NextClk(), Id(21), Id(50), 2'000));
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 2'100));
+  ASSERT_TRUE(h.Check().is_snapshot());
+
+  // Id(50) arrives and joins both copies; a click bills Id(1), which the
+  // snapshot already had.
+  h.Add(Imp(s.NextImp(), Id(50), 2'500));
+  h.Add(Clk(s.NextClk(), Id(22), Id(1), 3'000));
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 3'100));
+  const Delta d2 = h.Check().delta();
+  ASSERT_EQ(d2.inserted_size(), 1);
+  EXPECT_EQ(d2.inserted(0).id(), Id(50).ToBytes());
+  EXPECT_TRUE(d2.inserted(0).billed());
+  ASSERT_EQ(d2.newly_billed_size(), 1);
+  EXPECT_EQ(d2.newly_billed(0), Id(1).ToBytes());
+  ASSERT_EQ(d2.parked_removed_offsets_size(), 2);  // by offset, not click id
+  EXPECT_EQ(d2.parked_removed_offsets(0), dup1);
+
+  // Past the click window: both impressions are evicted, then Id(1) is
+  // stored again with a new time. A click parks for Id(60).
+  h.Add(Hb(Topic::kClicks, s.NextClk(), 700'000));
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 700'000));
+  h.Add(Imp(s.NextImp(), Id(1), 700'100, 3, 300));
+  h.Add(Clk(s.NextClk(), Id(23), Id(60), 700'200));
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 700'300));
+  const Delta d3 = h.Check().delta();
+  ASSERT_EQ(d3.inserted_size(), 1);
+  EXPECT_EQ(d3.inserted(0).cpc_micros(), 300);
+  ASSERT_EQ(d3.parked_added_size(), 1);
+
+  // Id(60) joins that click, then the click frontier passes its bin before
+  // the next checkpoint: the frontier, not a removal, accounts for it.
+  h.Add(Imp(s.NextImp(), Id(60), 700'300));
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 720'000));
+  h.Add(Hb(Topic::kClicks, s.NextClk(), 720'000));
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 720'100));
+  const Delta d4 = h.Check().delta();
+  EXPECT_EQ(d4.parked_removed_offsets_size(), 0);
+  EXPECT_GT(d4.click_frontier(), 700'200);
+}
+
+TEST(CheckpointDeltaTest, RejectsChainsThatDoNotFit) {
+  ChainHarness h;
+  Script& s = h.script();
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 1'000));
+  h.Add(Hb(Topic::kClicks, s.NextClk(), 1'000));
+  h.Add(Clk(s.NextClk(), Id(21), Id(50), 2'000));  // parked
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 2'100));
+  h.Check();
+  h.Add(Imp(s.NextImp(), Id(1), 2'500));
+  h.Add(Hb(Topic::kClicks, s.NextClk(), 2'600));
+  h.Check();
+  h.Add(Imp(s.NextImp(), Id(50), 3'000));  // joins the parked click
+  h.Add(Hb(Topic::kClicks, s.NextClk(), 3'100));
+  h.Add(Clk(s.NextClk(), Id(22), Id(1), 3'200));  // bills Id(1)
+  h.Add(Hb(Topic::kImpressions, s.NextImp(), 3'300));
+  h.Check();
+  const Snapshot& snap = h.chain()[0].snapshot();
+  const Delta& d1 = h.chain()[1].delta();
+  Delta d2 = h.chain()[2].delta();
+  ASSERT_EQ(d2.parked_removed_offsets_size(), 1);
+  ASSERT_EQ(d2.newly_billed_size(), 1);
+  const Config& cfg = h.cfg();
+  auto restore = [&](std::vector<Delta> ds, int32_t p = 0) {
+    return PartitionCore::FromSnapshot(p, cfg, snap, ds).status();
+  };
+  ASSERT_TRUE(restore({d1, d2}).ok());
+  EXPECT_FALSE(restore({d2, d1}).ok());  // out of order
+  EXPECT_FALSE(restore({d1, d1}).ok());  // applied twice
+  Delta other = d1;
+  other.set_partition(1);
+  EXPECT_FALSE(restore({other}).ok());
+  Delta missing = d2;
+  missing.set_parked_removed_offsets(0, 999);
+  EXPECT_FALSE(restore({d1, missing}).ok());
+  missing = d2;
+  missing.set_newly_billed(0, Id(777).ToBytes());
+  EXPECT_FALSE(restore({d1, missing}).ok());
+  // Without d1, Id(1) was never inserted, so billing it does not fit.
+  EXPECT_FALSE(restore({d2}).ok());
 }
 
 }  // namespace

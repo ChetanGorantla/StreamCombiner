@@ -5,7 +5,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
 #include <queue>
 #include <string>
@@ -17,32 +16,8 @@
 #include "core/partition.h"
 #include "core/types.h"
 
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
-
 namespace streamcombiner {
 namespace {
-
-// Resident set size in bytes (for bytes per stored impression).
-int64_t Rss() {
-#if defined(__APPLE__)
-  mach_task_basic_info info;
-  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
-                reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) {
-    return 0;
-  }
-  return static_cast<int64_t>(info.resident_size);
-#else
-  long pages = 0, resident = 0;
-  FILE* f = std::fopen("/proc/self/statm", "r");
-  if (f == nullptr) return 0;
-  if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0;
-  std::fclose(f);
-  return static_cast<int64_t>(resident) * 4096;
-#endif
-}
 
 uint64_t SplitMix(uint64_t* s) {
   uint64_t z = (*s += 0x9e3779b97f4a7c15ULL);
@@ -134,9 +109,19 @@ class Stream {
   std::priority_queue<InRecord, std::vector<InRecord>, Later> clicks_;
 };
 
+// HANDOFF.md 3.4 defaults (W = 1 h, N = 5000, T = 2 s, K = 15), with a
+// delta at every checkpoint after the first: what a shard thread does
+// between full snapshots. Full snapshots are measured on their own.
 Config BenchConfig() {
-  Config c;  // HANDOFF.md 3.4 defaults: W = 1 h, N = 5000, T = 2 s
-  c.checkpoint_every_batches = 1'000'000'000;  // checkpoints measured apart
+  Config c;
+  c.full_snapshot_every_checkpoints = 1'000'000'000;
+  return c;
+}
+
+// Checkpoints only where a benchmark takes them.
+Config ManualCheckpointConfig() {
+  Config c = BenchConfig();
+  c.checkpoint_every_batches = 1'000'000'000;
   return c;
 }
 
@@ -170,15 +155,14 @@ std::unique_ptr<PartitionCore> Prefilled(const Config& cfg, int64_t stored,
   return core;
 }
 
-// Records/s through one partition's core (merge, join, evict, batch) on one
-// thread, at a steady-state store of state.range(0) impressions.
+// Records/s through one partition's core (merge, join, evict, batch, delta
+// checkpoints) on one thread, at a steady-state store of state.range(0)
+// impressions.
 void BM_PartitionThroughput(benchmark::State& state) {
   const Config cfg = BenchConfig();
   const int64_t stored = state.range(0);
   Stream stream(cfg, stored);
-  const int64_t rss0 = Rss();
   auto core = Prefilled(cfg, stored, &stream);
-  const int64_t rss1 = Rss();
   std::vector<InRecord> a, b;
   stream.Next(2'000'000, &a, &b);
   std::vector<Batch> batches;
@@ -190,8 +174,9 @@ void BM_PartitionThroughput(benchmark::State& state) {
   state.SetItemsProcessed(static_cast<int64_t>(a.size() + b.size()));
   state.counters["stored"] =
       static_cast<double>(core->shard().impressions_stored());
-  state.counters["rss_bytes_per_stored"] =
-      static_cast<double>(rss1 - rss0) / static_cast<double>(stored);
+  state.counters["state_bytes_per_stored"] =
+      static_cast<double>(core->shard().StateBytes()) /
+      static_cast<double>(core->shard().impressions_stored());
   state.counters["batches"] = static_cast<double>(batches.size());
 }
 BENCHMARK(BM_PartitionThroughput)
@@ -245,7 +230,7 @@ BENCHMARK(BM_MapKey<std::string>)
 // click watermark past every stored impression, so all of them are erased
 // bin by bin. Reports time per evicted impression.
 void BM_Eviction(benchmark::State& state) {
-  const Config cfg = BenchConfig();
+  const Config cfg = ManualCheckpointConfig();
   const int64_t stored = state.range(0);
   int64_t evicted = 0;
   for (auto _ : state) {
@@ -320,8 +305,22 @@ BENCHMARK(BM_EncodeBatchFile);
 
 // Full snapshot of a 1M-impression state: capture + serialize, and
 // parse + restore (the two halves of a checkpoint round trip).
+void BM_SnapshotCapture(benchmark::State& state) {
+  const Config cfg = ManualCheckpointConfig();
+  Stream stream(cfg, state.range(0));
+  auto core = Prefilled(cfg, state.range(0), &stream);
+  for (auto _ : state) {
+    Snapshot s = core->MakeSnapshot();
+    benchmark::DoNotOptimize(s.impressions_size());
+  }
+  state.SetItemsProcessed(
+      state.iterations() *
+      static_cast<int64_t>(core->shard().impressions_stored()));
+}
+BENCHMARK(BM_SnapshotCapture)->Arg(1'000'000)->Unit(benchmark::kMillisecond);
+
 void BM_SnapshotWrite(benchmark::State& state) {
-  const Config cfg = BenchConfig();
+  const Config cfg = ManualCheckpointConfig();
   Stream stream(cfg, state.range(0));
   auto core = Prefilled(cfg, state.range(0), &stream);
   std::string bytes;
@@ -337,7 +336,7 @@ void BM_SnapshotWrite(benchmark::State& state) {
 BENCHMARK(BM_SnapshotWrite)->Arg(1'000'000)->Unit(benchmark::kMillisecond);
 
 void BM_SnapshotRestore(benchmark::State& state) {
-  const Config cfg = BenchConfig();
+  const Config cfg = ManualCheckpointConfig();
   Stream stream(cfg, state.range(0));
   auto core = Prefilled(cfg, state.range(0), &stream);
   const std::string bytes = core->MakeSnapshot().SerializeAsString();
@@ -352,6 +351,85 @@ void BM_SnapshotRestore(benchmark::State& state) {
       static_cast<int64_t>(core->shard().impressions_stored()));
 }
 BENCHMARK(BM_SnapshotRestore)->Arg(1'000'000)->Unit(benchmark::kMillisecond);
+
+// A delta covering state.range(1) impressions of input on a state of
+// state.range(0): capture + serialize (the shard thread's cost per
+// checkpoint), against a full snapshot of the same state.
+void BM_DeltaWrite(benchmark::State& state) {
+  Config cfg = ManualCheckpointConfig();
+  cfg.full_snapshot_every_checkpoints = 1'000'000;
+  Stream stream(cfg, state.range(0));
+  auto core = Prefilled(cfg, state.range(0), &stream);
+  std::vector<Batch> batches;
+  core->TakeCheckpoint();  // the chain's snapshot
+  std::string bytes;
+  for (auto _ : state) {
+    state.PauseTiming();
+    Feed(core.get(), &stream, state.range(1), &batches);
+    // Feed stops where the merge must wait, which may be mid-batch; a
+    // checkpoint needs a boundary, so finish the open batch first.
+    while (!core->AtBatchBoundary()) {
+      std::vector<InRecord> a, b;
+      stream.Next(1, &a, &b);
+      for (const InRecord& r : a) core->Push(r);
+      for (const InRecord& r : b) core->Push(r);
+      core->Run(&batches, 1);
+    }
+    batches.clear();
+    state.ResumeTiming();
+    bytes = core->TakeCheckpoint().delta().SerializeAsString();
+    benchmark::DoNotOptimize(bytes.data());
+  }
+  state.counters["delta_bytes"] = static_cast<double>(bytes.size());
+}
+BENCHMARK(BM_DeltaWrite)
+    ->Args({1'000'000, 100'000})
+    ->Iterations(5)
+    ->Unit(benchmark::kMillisecond);
+
+// Restore from a snapshot of state.range(0) plus 9 deltas of
+// state.range(1) impressions each: the longest chain at the default
+// full_snapshot_every_checkpoints = 10.
+void BM_ChainRestore(benchmark::State& state) {
+  Config cfg = ManualCheckpointConfig();
+  cfg.full_snapshot_every_checkpoints = 10;
+  Stream stream(cfg, state.range(0));
+  auto core = Prefilled(cfg, state.range(0), &stream);
+  std::vector<Batch> batches;
+  std::string snapshot;
+  std::vector<std::string> deltas;
+  for (int i = 0; i < 10; ++i) {
+    if (i > 0) Feed(core.get(), &stream, state.range(1), &batches);
+    while (!core->AtBatchBoundary()) {
+      std::vector<InRecord> a, b;
+      stream.Next(1, &a, &b);
+      for (const InRecord& r : a) core->Push(r);
+      for (const InRecord& r : b) core->Push(r);
+      core->Run(&batches, 1);
+    }
+    batches.clear();
+    const Checkpoint c = core->TakeCheckpoint();
+    if (c.is_snapshot()) {
+      snapshot = c.snapshot().SerializeAsString();
+    } else {
+      deltas.push_back(c.delta().SerializeAsString());
+    }
+  }
+  for (auto _ : state) {
+    Snapshot s;
+    benchmark::DoNotOptimize(s.ParseFromString(snapshot));
+    std::vector<Delta> ds(deltas.size());
+    for (size_t i = 0; i < ds.size(); ++i) {
+      benchmark::DoNotOptimize(ds[i].ParseFromString(deltas[i]));
+    }
+    auto restored = PartitionCore::FromSnapshot(0, cfg, s, ds);
+    if (!restored.ok()) state.SkipWithError(restored.status().ToString());
+  }
+  state.counters["deltas"] = static_cast<double>(deltas.size());
+}
+BENCHMARK(BM_ChainRestore)
+    ->Args({1'000'000, 100'000})
+    ->Unit(benchmark::kMillisecond);
 
 }  // namespace
 }  // namespace streamcombiner

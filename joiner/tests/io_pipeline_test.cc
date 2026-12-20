@@ -67,7 +67,15 @@ class RecordingSink : public io::BatchSink {
     absl::MutexLock l(mu_);
     auto [it, inserted] = batches_[b.partition].emplace(b.batch_seq, r);
     if (!inserted && it->second != r) ++mismatches_;
-    if (b.checkpoint) last_checkpoint_[b.partition] = *b.checkpoint;
+    if (b.checkpoint) {
+      // The chain a restore would load, as CheckpointStore builds it.
+      io::StoredCheckpoint& c = chains_[b.partition];
+      if (b.checkpoint->is_snapshot()) {
+        c = io::StoredCheckpoint{b.checkpoint->snapshot(), {}};
+      } else {
+        c.deltas.push_back(b.checkpoint->delta());
+      }
+    }
     return io::WriteResult::kOk;
   }
 
@@ -81,10 +89,10 @@ class RecordingSink : public io::BatchSink {
     for (const auto& [seq, r] : batches_[p]) s += r;
     return s;
   }
-  std::optional<Snapshot> LastCheckpoint(int32_t p) {
+  std::optional<io::StoredCheckpoint> LastCheckpoint(int32_t p) {
     absl::MutexLock l(mu_);
-    auto it = last_checkpoint_.find(p);
-    if (it == last_checkpoint_.end()) return std::nullopt;
+    auto it = chains_.find(p);
+    if (it == chains_.end()) return std::nullopt;
     return it->second;
   }
   int mismatches() {
@@ -96,7 +104,7 @@ class RecordingSink : public io::BatchSink {
   Config cfg_;
   absl::Mutex mu_;
   std::map<int32_t, std::map<int64_t, std::string>> batches_;
-  std::map<int32_t, Snapshot> last_checkpoint_;
+  std::map<int32_t, io::StoredCheckpoint> chains_;
   int mismatches_ = 0;
 };
 
@@ -198,16 +206,18 @@ TEST(IoPipelineTest, RestartFromCheckpointReplaysIdentically) {
   // "Crash" partition 0 and restore it from its last checkpoint.
   pipe.router->RemovePartition(0);
   pipe.writer.DrainAndRemove(0);
-  const Snapshot snap = *pipe.sink.LastCheckpoint(0);
-  auto restored = PartitionCore::FromSnapshot(0, cfg, snap);
+  const io::StoredCheckpoint snap = *pipe.sink.LastCheckpoint(0);
+  auto restored =
+      PartitionCore::FromSnapshot(0, cfg, snap.snapshot, snap.deltas);
   ASSERT_TRUE(restored.ok()) << restored.status();
+  const int64_t next_imp = restored->shard().next_offset(Topic::kImpressions);
+  const int64_t next_clk = restored->shard().next_offset(Topic::kClicks);
   pipe.writer.AddPartition(0, 1);
   pipe.router->AddPartition(0, 1, std::move(*restored));
   // Redeliver from a little before the checkpoint: already-processed offsets
   // are ignored by the core.
-  pos[0] = {
-      static_cast<size_t>(std::max<int64_t>(0, snap.next_imp_offset() - 5)),
-      static_cast<size_t>(snap.next_click_offset())};
+  pos[0] = {static_cast<size_t>(std::max<int64_t>(0, next_imp - 5)),
+            static_cast<size_t>(next_clk)};
   pos[1] = {
       static_cast<size_t>(static_cast<double>(streams[1].impressions.size()) *
                           0.6),
@@ -258,12 +268,16 @@ TEST(IoPipelineTest, DrainStopsAtTheNextBoundaryAndResumesIdentically) {
   for (auto& [p, s] : streams) {
     router->RemovePartition(p);
     writer.DrainAndRemove(p);
-    const std::optional<Snapshot> snap = sink.LastCheckpoint(p);
+    const std::optional<io::StoredCheckpoint> snap = sink.LastCheckpoint(p);
     ASSERT_TRUE(snap.has_value());
     // The drain checkpoint is at the end of the last written batch.
-    EXPECT_EQ(static_cast<size_t>(snap->batch_seq()), sink.Count(p));
+    const int64_t drained_at = snap->deltas.empty()
+                                   ? snap->snapshot.batch_seq()
+                                   : snap->deltas.back().batch_seq();
+    EXPECT_EQ(static_cast<size_t>(drained_at), sink.Count(p));
 
-    auto core = PartitionCore::FromSnapshot(p, cfg, *snap);
+    auto core =
+        PartitionCore::FromSnapshot(p, cfg, snap->snapshot, snap->deltas);
     ASSERT_TRUE(core.ok()) << core.status();
     for (const InRecord& r : s.impressions) core->Push(r);
     for (const InRecord& r : s.clicks) core->Push(r);

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -56,6 +57,14 @@ class Shard {
   size_t parked_clicks() const { return parked_count_; }
   const ShardStats& stats() const { return stats_; }
 
+  // Heap bytes held by the join state: hash tables (slots plus one control
+  // byte each), bins, and the change log. For benchmarks and sizing.
+  size_t StateBytes() const;
+
+  // Forgets the changes recorded for the next delta. Called when a
+  // checkpoint (snapshot or delta) is taken.
+  void ClearCheckpointChanges();
+
  private:
   friend class CheckpointCodec;
 
@@ -68,6 +77,19 @@ class Shard {
   struct Expiring {
     Id128 impression_id;
     ParkedClick click;
+  };
+  // What changed since the last checkpoint (HANDOFF.md 4.8), recorded as
+  // keys: a delta reads each entry's current value when it is taken. Kept
+  // in event order; evictions need no record (the frontiers say them).
+  struct Unparked {
+    int64_t offset;
+    int64_t event_time_ms;
+  };
+  struct Changes {
+    std::vector<Id128> inserted;  // impressions stored
+    std::vector<Id128> billed;    // stored impressions billed by a click
+    std::vector<std::pair<Id128, int64_t>> parked;  // (impression, offset)
+    std::vector<Unparked> unparked;                 // parked clicks joined
   };
 
   void ProcessImpression(const InRecord& r, std::vector<OutRecord>* out);
@@ -91,6 +113,7 @@ class Shard {
   std::array<int64_t, kNumTopics> next_offset_ = {0, 0};
 
   size_t parked_count_ = 0;
+  Changes changes_;
   std::vector<Expiring> expiring_;  // scratch for ExpireClickBin
   ShardStats stats_;
 };

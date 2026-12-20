@@ -8,6 +8,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "checkpoint.pb.h"
 #include "core/batcher.h"
 #include "core/merger.h"
@@ -24,7 +25,12 @@ absl::Status ValidateConfig(const Config& cfg);
 // capture. This is the whole interface the I/O layer drives:
 //
 //   Push() records as they arrive (per topic, offset order) ->
-//   Run() -> completed Batches (with a Snapshot attached every K batches).
+//   Run() -> completed Batches (with a Checkpoint attached every K batches).
+//
+// Checkpoints (HANDOFF.md 4.8): the first one a core takes is a full
+// snapshot, and so is every full_snapshot_every_checkpoints-th after it;
+// the rest are deltas against the previous one. A core is built fresh for
+// every claim (generation), so a delta chain never spans two generations.
 //
 // Output is a pure function of the two per-topic record sequences: the
 // arrival interleaving and the chunking of Run() calls never matter.
@@ -35,11 +41,11 @@ class PartitionCore {
   // Precondition: ValidateConfig(cfg).ok().
   PartitionCore(int32_t partition, const Config& cfg);
 
-  // Restores a partition from a checkpoint taken by MakeSnapshot() or
-  // attached to a Batch. Input must resume at the snapshot's next offsets.
-  static absl::StatusOr<PartitionCore> FromSnapshot(int32_t partition,
-                                                    const Config& cfg,
-                                                    const Snapshot& snapshot);
+  // Restores a partition from a snapshot and the deltas taken after it, in
+  // order. Input must resume at the last one's next offsets.
+  static absl::StatusOr<PartitionCore> FromSnapshot(
+      int32_t partition, const Config& cfg, const Snapshot& snapshot,
+      absl::Span<const Delta> deltas = {});
 
   // Buffers one record. Returns false (and ignores it) if its offset was
   // already pushed or processed for its topic, so redelivery is harmless.
@@ -57,7 +63,12 @@ class PartitionCore {
   // True if no record has been processed since the last cut.
   bool AtBatchBoundary() const { return batcher_.records_in_batch() == 0; }
 
-  // Full snapshot at the current boundary. Precondition: AtBatchBoundary().
+  // The next checkpoint in this core's chain, at the current boundary (also
+  // used for graceful drain). Precondition: AtBatchBoundary().
+  Checkpoint TakeCheckpoint();
+
+  // A full snapshot of the current state, outside the chain (tests compare
+  // states with it). Precondition: AtBatchBoundary().
   Snapshot MakeSnapshot() const;
 
   int32_t partition() const { return shard_.partition(); }
@@ -72,6 +83,7 @@ class PartitionCore {
   Batcher batcher_;
   Merger merger_;
   std::array<int64_t, kNumTopics> pushed_next_ = {0, 0};
+  int64_t checkpoints_taken_ = 0;
   std::vector<OutRecord> scratch_;
 };
 

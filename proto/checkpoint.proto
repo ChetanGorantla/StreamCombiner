@@ -59,7 +59,9 @@ message Delta {
   repeated ImpressionEntry inserted = 9;
   repeated bytes newly_billed = 10; // impressions inserted earlier, billed since
   repeated ParkedEntry parked_added = 11;
-  repeated bytes parked_removed_click_ids = 12; // joined or expired
+  // Unused: click ids are not unique (a click can be delivered twice), so
+  // removals are named by click offset (field 20). docs/DECISIONS.md D-044.
+  repeated bytes parked_removed_click_ids = 12;
   string code_version = 13;
   int64 cover_start_imp_offset = 14;
   int64 cover_start_click_offset = 15;
@@ -68,6 +70,10 @@ message Delta {
   int64 pending_in_clicks = 17;
   int64 pending_in_heartbeats = 18;
   int64 pending_in_quarantined = 19;
+  // Parked clicks that were in the previous checkpoint and have since been
+  // joined, by click offset (unique per partition). Expired clicks are not
+  // listed: click_frontier removes them.
+  repeated int64 parked_removed_offsets = 20;
 }
 
 message Manifest {

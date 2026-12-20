@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/container/btree_map.h"
@@ -44,6 +45,20 @@ struct BatchCounts {
   friend bool operator==(const BatchCounts&, const BatchCounts&) = default;
 };
 
+// A checkpoint taken at a batch boundary (HANDOFF.md 4.8): a full snapshot,
+// or a delta against the previous checkpoint taken by the same core.
+struct Checkpoint {
+  std::variant<Snapshot, Delta> data;
+
+  bool is_snapshot() const { return std::holds_alternative<Snapshot>(data); }
+  const Snapshot& snapshot() const { return std::get<Snapshot>(data); }
+  const Delta& delta() const { return std::get<Delta>(data); }
+  // The sequence number of the next batch.
+  int64_t batch_seq() const {
+    return is_snapshot() ? snapshot().batch_seq() : delta().batch_seq();
+  }
+};
+
 // A cut batch (HANDOFF.md 4.6). Offsets are "next offset" values, so
 // [start, end) is the input range of this batch and [cover_start, end) is the
 // range its file's summary covers (it includes preceding empty batches).
@@ -62,7 +77,7 @@ struct Batch {
   // (docs/DECISIONS.md D-036).
   int64_t pending_clicks = 0;
   // Present when this boundary is a checkpoint (batch_seq % K == K - 1).
-  std::optional<Snapshot> checkpoint;
+  std::optional<Checkpoint> checkpoint;
 
   bool has_file() const { return !records.empty(); }
 };
