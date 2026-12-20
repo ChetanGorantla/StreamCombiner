@@ -2,6 +2,11 @@
 #
 # Host ports:   Kafka localhost:9092   Redis localhost:6379   LocalStack localhost:4566
 # In-network:   kafka:19092            redis:6379             localstack:4566
+#
+# The `app` profile (`make app-up`) adds 3 workers, the live generator
+# (localhost:8081) and the dashboard (http://localhost:8080), all on run_id
+# "dev". The dashboard finds workers by their label and controls them through
+# the Docker socket.
 name: streamcombiner
 
 services:
@@ -85,3 +90,54 @@ services:
       timeout: 20s
       retries: 30
       start_period: 10s
+
+  # --- app profile ---------------------------------------------------------
+  worker:
+    profiles: ["app"]
+    build: { context: .., dockerfile: deploy/worker.Dockerfile }
+    image: streamcombiner-worker
+    deploy: { replicas: 3 }
+    # A drained worker exits 0 and comes back, as a deploy would; one stopped
+    # with `docker kill` stays down until started again (dashboard: Start).
+    restart: always
+    labels:
+      streamcombiner.role: worker
+      streamcombiner.admin-port: "9100"
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    volumes:
+      - ./app/worker.json:/etc/streamcombiner/worker.json:ro
+    depends_on:
+      kafka: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      localstack: { condition: service_healthy }
+
+  generator:
+    profiles: ["app"]
+    build: { context: .., dockerfile: deploy/go.Dockerfile }
+    image: streamcombiner-go
+    restart: unless-stopped
+    command: ["generator", "--mode", "live", "--brokers", "kafka:19092", "--redis", "redis:6379",
+              "--run-id", "dev", "--http", ":8081", "--campaigns", "/etc/streamcombiner/campaigns.yaml",
+              "--impressions-per-sec", "${SC_RATE:-2000}"]
+    ports:
+      - "8081:8081"
+    depends_on:
+      kafka: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  dashboard:
+    profiles: ["app"]
+    image: streamcombiner-go
+    restart: unless-stopped
+    command: ["dashboard", "--http", ":8080", "--redis", "redis:6379", "--run-id", "dev",
+              "--generator", "http://generator:8081"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      generator: { condition: service_started }

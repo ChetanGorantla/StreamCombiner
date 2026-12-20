@@ -1,0 +1,7 @@
+# Image builds need only sources (deploy/*.Dockerfile).
+build/
+.git/
+**/vcpkg_installed/
+tests/
+docs/
+*.md
