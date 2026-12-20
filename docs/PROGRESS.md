@@ -374,3 +374,62 @@ redis_outage, stuck_partition, future_ts, retention_gap.
 - The dashboard page was smoke-tested in Node (the script renders live
   state with no errors) and its API end to end, but not yet looked at in
   a browser.
+
+## Phase 5: Performance (2026-12-19)
+
+**Gate met:** SLOs measured and documented in `docs/RESULTS.md`. At ~49K
+events/s on the local stack, the defaults give p99 1.7 s (< 10 s) and
+recovery 13.9 s after `kill -9` (< 30 s). 26 of 27 sweep points meet both.
+
+### Built
+- **Benchmarks** (`joiner/bench`, `make bench`): partition throughput at
+  1M and 10M stored impressions, Id128 vs std::string keys, eviction, the
+  output encoder, snapshot and delta write, snapshot and chain restore.
+  `Shard::StateBytes()` counts state memory exactly (120 B per impression
+  at 10M).
+- **Incremental checkpoints** (D-044, D-045): a full snapshot every
+  `full_snapshot_every_checkpoints` (10), deltas in between. The shard logs
+  changes since the last checkpoint; restore applies the chain strictly and
+  rebuilds the bins. Chains never span generations; the checkpoint store
+  refuses a delta for another generation's chain. Removed parked clicks are
+  named by offset (`parked_removed_offsets`), since click ids repeat.
+- **Profiling:** the core is bound by hash-map cache misses; a worker under
+  load is almost entirely idle. No changes were warranted (RESULTS.md).
+- **Compact state:** measured, already at target; no narrowing (D-046).
+- **Load test and SLO sweep** (`tests/perf/sweep.sh`, `make perf-sweep`,
+  D-047, D-048): 27 points over N, T and K, raw data in
+  `docs/results/sweep.csv`.
+
+### Test results
+- `ctest`: 95/95 pass, including:
+  - the 200-trial crash test over delta chains (2,000 trials also pass);
+  - restore(snapshot + deltas) == live state at every checkpoint of all 20
+    datasets;
+  - targeted delta tests (re-insertion after eviction, a click delivered
+    twice, the frontier passing a joined click, malformed chains).
+- Dropping billed changes from the delta encoder fails both the unit and
+  sim tests.
+- e2e with delta checkpoints: replay_diff (45 crashes, 1066 objects
+  identical, 323 deltas written), zombie, drain and retention_gap pass, all
+  with clean reconciles.
+- Sweep: every point sustained the offered rate. p99 0.5–5.4 s, recovery
+  13.8–22 s, except N = 20000, T = 5 s, K = 45 at 31.0 s (a checkpoint every
+  225 s of data). Workers used ~210K–340K events per CPU-second.
+
+### Found along the way
+- A crash test that checkpoints a boundary already carrying a checkpoint
+  produces a delta that repeats a batch_seq. Restore rejects it; the test
+  now does what the router does (no second checkpoint).
+- The bench at first took no checkpoints, so the change log grew without
+  bound and inflated memory. It now checkpoints like production.
+- The first sweep was invalid: the Mac slept on battery, pausing Kafka for
+  ~3 minutes at a time. The sweep now keeps the host awake (D-048).
+
+### Known gaps
+- At the spec's W = 1 h and 50K events/s, recovery would likely exceed 30 s:
+  eager rebalancing makes each survivor restore every partition, one after
+  another (RESULTS.md, "Recovery at production scale"). Not measurable on
+  this machine. Parallel restore on assign is the main lever.
+- Delta capture looks up every inserted impression, roughly halving core
+  throughput at 10M state. Still ~100× the need, so not optimized.
+- The sweep is not in CI (~90 min).
