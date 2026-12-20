@@ -1,0 +1,7 @@
+# Load-test campaigns: generator/campaigns.yaml with budgets that never bind,
+# so the ad server never suppresses traffic during a run.
+campaigns:
+  - {id: 1, cpc_micros: 250000, daily_budget_micros: 1000000000000000, weight: 4}
+  - {id: 2, cpc_micros: 120000, daily_budget_micros: 1000000000000000, weight: 3}
+  - {id: 3, cpc_micros: 800000, daily_budget_micros: 1000000000000000, weight: 2}
+  - {id: 4, cpc_micros: 50000, daily_budget_micros: 1000000000000000, weight: 1}

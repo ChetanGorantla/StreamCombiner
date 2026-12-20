@@ -38,9 +38,14 @@ const char* TopicLabel(Topic t) {
   return t == Topic::kImpressions ? "impressions" : "clicks";
 }
 
+// Fine between 250 ms and 10 s, where the latency and recovery SLOs are
+// decided (DESIGN.md 3): a p99 interpolated within a bucket is off by at
+// most half its width.
 prometheus::Histogram::BucketBoundaries MsBuckets() {
-  return {50,    100,   250,   500,   1000,   2000,   5000,
-          10000, 20000, 30000, 60000, 120000, 300000, 600000};
+  return {25,    50,    100,   250,   500,    750,    1000,   1250,
+          1500,  1750,  2000,  2500,  3000,   3500,   4000,   4500,
+          5000,  6000,  7000,  8000,  9000,   10000,  12500,  15000,
+          20000, 25000, 30000, 60000, 120000, 300000, 600000};
 }
 
 }  // namespace
