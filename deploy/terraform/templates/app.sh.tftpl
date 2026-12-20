@@ -1,0 +1,40 @@
+#!/bin/bash
+# Three workers, the live generator and the dashboard, as the compose `app`
+# profile runs them locally. Images: ${images_etag}
+set -euxo pipefail
+dnf install -y docker
+systemctl enable --now docker
+
+aws s3 cp s3://${ops_bucket}/artifacts/images.tar.gz - | gunzip | docker load
+mkdir -p /etc/streamcombiner
+cat > /etc/streamcombiner/worker.json <<'JSON'
+${worker_json}
+JSON
+docker network create sc
+
+# Wait for the broker; infra creates the topics seconds after it is up, and
+# the containers below restart until they can start.
+until timeout 2 bash -c "</dev/tcp/${infra_ip}/9092"; do
+  sleep 5
+done
+sleep 20
+
+for i in 1 2 3; do
+  # A drained worker exits 0 and comes back, as a deploy would; one stopped
+  # with `docker kill` stays down until started again (dashboard: Start).
+  docker run -d --name worker-$i --network sc --restart always \
+    --label streamcombiner.role=worker --label streamcombiner.admin-port=9100 \
+    -e AWS_REGION=${region} \
+    -v /etc/streamcombiner/worker.json:/etc/streamcombiner/worker.json:ro \
+    streamcombiner-worker
+done
+
+docker run -d --name generator --network sc --restart unless-stopped -p 8081:8081 \
+  streamcombiner-go generator --mode live --brokers ${infra_ip}:9092 --redis ${infra_ip}:6379 \
+  --run-id ${run_id} --http :8081 --campaigns /etc/streamcombiner/campaigns.yaml \
+  --impressions-per-sec ${rate} --partitions ${partitions}
+
+docker run -d --name dashboard --network sc --restart unless-stopped -p 8080:8080 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  streamcombiner-go dashboard --http :8080 --redis ${infra_ip}:6379 --run-id ${run_id} \
+  --generator http://generator:8081

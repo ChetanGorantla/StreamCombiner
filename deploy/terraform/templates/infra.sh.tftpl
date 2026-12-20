@@ -1,0 +1,41 @@
+#!/bin/bash
+# Kafka (KRaft, one broker) and Redis, as deploy/docker-compose.yml runs them
+# locally. Topics are created by the same checked script (create-topics.sh).
+set -euxo pipefail
+dnf install -y docker
+systemctl enable --now docker
+
+mkdir -p /opt/sc /var/lib/sc-kafka
+chown 1000:1000 /var/lib/sc-kafka
+aws s3 cp s3://${ops_bucket}/deploy/create-topics.sh /opt/sc/create-topics.sh
+
+# Serving layer only; rebuilt from S3 on loss (DESIGN.md D10). No persistence.
+docker run -d --name redis --restart always -p 6379:6379 \
+  redis:7.4-alpine redis-server --save "" --appendonly no
+
+docker run -d --name kafka --restart always -p 9092:9092 \
+  -v /var/lib/sc-kafka:/var/lib/kafka/data \
+  -e KAFKA_NODE_ID=1 \
+  -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://${infra_ip}:9092 \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_LOG_DIRS=/var/lib/kafka/data \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+  -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
+  apache/kafka:4.1.1
+
+until docker exec kafka /opt/kafka/bin/kafka-broker-api-versions.sh \
+    --bootstrap-server localhost:9092 > /dev/null 2>&1; do
+  sleep 3
+done
+docker run --rm --network host -e BOOTSTRAP=localhost:9092 -e NUM_PARTITIONS=${partitions} \
+  -v /opt/sc/create-topics.sh:/scripts/create-topics.sh:ro \
+  --entrypoint /bin/bash apache/kafka:4.1.1 /scripts/create-topics.sh
+touch /opt/sc/ready
