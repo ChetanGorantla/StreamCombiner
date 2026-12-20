@@ -356,9 +356,12 @@ func (p *Poller) diff(now time.Time, workers []Worker, parts []Partition) {
 				add("failure", "%s: p%d FAILED", w.Name, pt.Partition)
 			}
 		}
-		if w.Counters != nil || w.State != "running" {
-			p.prev[w.Container.ID] = w
+		// Keep the last counters and partitions seen while the worker is
+		// unreachable, so its next answer is compared with them.
+		if w.Counters == nil && had {
+			w.Counters, w.Partitions = old.Counters, old.Partitions
 		}
+		p.prev[w.Container.ID] = w
 	}
 	for id, w := range p.prev {
 		if !seen[id] {
@@ -395,6 +398,21 @@ func (p *Poller) Subscribe() (chan []byte, func()) {
 		p.mu.Lock()
 		delete(p.subs, ch)
 		p.mu.Unlock()
+	}
+}
+
+// Died records a worker container's exit (Docker die event): a worker
+// often exits before a poll sees its last counters.
+func (p *Poller) Died(name, exitCode string) {
+	switch exitCode {
+	case "5":
+		p.Note("fence", "%s exited 5: fenced", name)
+	case "137":
+		p.Note("failure", "%s exited 137: killed (or a failpoint fired)", name)
+	case "0":
+		p.Note("worker", "%s exited 0: drained or stopped", name)
+	default:
+		p.Note("failure", "%s exited %s", name, exitCode)
 	}
 }
 
