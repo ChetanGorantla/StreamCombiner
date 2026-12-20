@@ -18,7 +18,7 @@ CPP_SOURCES = $(shell find joiner -type f \( -name '*.h' -o -name '*.cc' \) 2>/d
         purity proto proto-lint proto-breaking fmt fmt-check clean \
         e2e e2e-replay-diff e2e-zombie e2e-budget e2e-s3-outage e2e-redis-outage \
         e2e-stuck-partition e2e-future-ts e2e-retention-gap e2e-drain \
-        app-up app-down reconcile bench perf-sweep
+        app-up app-down reconcile bench perf-sweep aws-build aws-demo
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-16s %s\n",$$1,$$2}'
@@ -69,6 +69,20 @@ bench: ## Core benchmarks (release build; HANDOFF.md 10.4)
 
 perf-sweep: cpp-build ## Live load test + N/T/K SLO sweep, ~2 h (needs `make up`)
 	tests/perf/sweep.sh
+
+aws-build: ## Images and reconcile Lambda for deploy/terraform (arm64)
+	docker compose -f deploy/docker-compose.yml --profile app build worker generator
+	@for i in streamcombiner-worker streamcombiner-go; do \
+	  a=$$(docker image inspect -f '{{.Architecture}}' $$i); \
+	  [ "$$a" = arm64 ] || { echo "$$i is $$a; the instances are arm64 (Graviton)"; exit 1; }; \
+	done
+	mkdir -p build/aws
+	docker save streamcombiner-worker streamcombiner-go | gzip > build/aws/images.tar.gz
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags lambda.norpc -o build/aws/bootstrap ./reconcile/cmd/reconcile-lambda
+	cd build/aws && rm -f reconcile-lambda.zip && zip -q reconcile-lambda.zip bootstrap
+
+aws-demo: ## Phase 6 demo on the applied stack: chaos, injected drift, alarms
+	tests/aws/demo.sh
 
 go-build: ## Build all Go packages
 	go build ./...
