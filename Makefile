@@ -18,7 +18,7 @@ CPP_SOURCES = $(shell find joiner -type f \( -name '*.h' -o -name '*.cc' \) 2>/d
         purity proto proto-lint proto-breaking fmt fmt-check clean \
         e2e e2e-replay-diff e2e-zombie e2e-budget e2e-s3-outage e2e-redis-outage \
         e2e-stuck-partition e2e-future-ts e2e-retention-gap e2e-drain \
-        app-up app-down reconcile bench
+        app-up app-down reconcile bench perf-sweep
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-16s %s\n",$$1,$$2}'
@@ -66,6 +66,9 @@ bench: ## Core benchmarks (release build; HANDOFF.md 10.4)
 	cd joiner && cmake --preset release
 	cmake --build build/release --target core_bench
 	build/release/bench/core_bench $(BENCH_ARGS)
+
+perf-sweep: cpp-build ## Live load test + N/T/K SLO sweep, ~2 h (needs `make up`)
+	tests/perf/sweep.sh
 
 go-build: ## Build all Go packages
 	go build ./...
