@@ -12,7 +12,9 @@ recovery scales to production state sizes, are below.
 
 ## Setup
 
-- Apple M6, 12 cores, 16 GB, macOS 27.3, Apple clang 21, on battery.
+- Apple M6, 12 cores, 16 GB, macOS 27.3, Apple clang 21. Benchmarks on AC
+  power; the sweep ran on battery (its numbers are latency and recovery,
+  set by batching and timeouts, not CPU speed).
 - Kafka 4.1.1 (KRaft, one broker), Redis 7 and LocalStack 4.9.2 run in a
   Colima VM (4 vCPU, 8 GB). Workers, generator and dashboard run natively.
 - 16 partitions, 3 workers (4 shard and 2 writer threads each). The live
@@ -24,23 +26,23 @@ recovery scales to production state sizes, are below.
 
 ## Core benchmarks
 
-`make bench` (release build, one thread). Partition throughput includes
-merge, join, eviction, batching and a delta checkpoint every 15 batches.
-Throughput varied between runs (the host was also running other work, or on
-battery), so the range of runs is shown.
+`make bench` (release build, one thread, AC power). Partition throughput
+includes merge, join, eviction, batching and a delta checkpoint every 15
+batches; each state size was also run in its own process, and the two
+agree within 7%. A run on battery was 30–50% slower and is not used.
 
 | Benchmark | Result |
 |---|---|
-| Partition throughput, 1M stored impressions | 3.7–11.7M records/s |
-| Partition throughput, 10M stored impressions | 2.7–10.8M records/s (4.2M with checkpoints, quiet host) |
+| Partition throughput, 1M stored impressions | 7.4M records/s |
+| Partition throughput, 10M stored impressions | 4.2M records/s |
 | State memory per stored impression (exact) | 150 B at 1M, 120 B at 10M |
-| `flat_hash_map`, Id128 vs std::string key (1M insert + find) | 71–87M vs 37–53M ops/s; 120 vs 136 B/entry |
-| Eviction | 15–27 ns per impression |
-| Output encoder | 9.0–9.5M records/s (2.3 GiB/s) |
-| Snapshot capture / capture + serialize, 1M | 79–84 ms / 92–106 ms (36 MB) |
-| Snapshot restore (parse + rebuild), 1M | 65–70 ms (14–15M entries/s) |
-| Delta of 100K impressions on a 1M state, capture + serialize | 11–12 ms (3.6 MB) |
-| Restore 1M snapshot + 9 deltas of 100K | 148–167 ms |
+| `flat_hash_map`, Id128 vs std::string key (1M insert + find) | 80M vs 51M ops/s; 120 vs 136 B/entry |
+| Eviction | 15.5 ns per impression |
+| Output encoder | 9.0M records/s (2.3 GiB/s) |
+| Snapshot capture / capture + serialize, 1M | 79 ms / 92 ms (36 MB) |
+| Snapshot restore (parse + rebuild), 1M | 68 ms (14.8M entries/s) |
+| Delta of 100K impressions on a 1M state, capture + serialize | 11.5 ms (3.6 MB) |
+| Restore 1M snapshot + 9 deltas of 100K | 152 ms |
 
 State memory is the hash slot (56 bytes plus a control byte) at absl's
 44–87.5% load, about 20 bytes of bin entries, and the change log for the next
