@@ -18,7 +18,7 @@ CPP_SOURCES = $(shell find joiner -type f \( -name '*.h' -o -name '*.cc' \) 2>/d
         purity proto proto-lint proto-breaking fmt fmt-check clean \
         e2e e2e-replay-diff e2e-zombie e2e-budget e2e-s3-outage e2e-redis-outage \
         e2e-stuck-partition e2e-future-ts e2e-retention-gap e2e-drain \
-        reconcile
+        app-up app-down reconcile
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-16s %s\n",$$1,$$2}'
@@ -28,8 +28,15 @@ up: ## Start Kafka, Redis, LocalStack; create topics, bucket, table
 	$(COMPOSE) up -d --wait kafka redis localstack
 	$(COMPOSE) run --rm kafka-init
 
-down: ## Stop infra and delete its volumes
-	$(COMPOSE) --profile init down -v --remove-orphans
+down: ## Stop infra (and the app) and delete its volumes
+	$(COMPOSE) --profile init --profile app down -v --remove-orphans
+
+app-up: up ## Workers x3, live generator, dashboard on http://localhost:8080
+	$(COMPOSE) --profile app up -d --build worker generator dashboard
+
+app-down: ## Stop the app profile (infra keeps running)
+	$(COMPOSE) --profile app stop worker generator dashboard
+	$(COMPOSE) --profile app rm -f worker generator dashboard
 
 reconcile: ## Reconcile a run: make reconcile RUN=dev
 	go run ./reconcile/cmd/reconcile --endpoint $(S3_ENDPOINT) --run-id $(or $(RUN),dev)

@@ -1,0 +1,9 @@
+{
+  "run_id": "dev",
+  "brokers": "kafka:19092",
+  "s3_endpoint": "http://localstack:4566",
+  "dynamodb_endpoint": "http://localstack:4566",
+  "redis_addr": "redis:6379",
+  "admin_addr": "0.0.0.0:9100",
+  "metrics_addr": "0.0.0.0:9101"
+}
