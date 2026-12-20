@@ -841,3 +841,80 @@ Go binaries ship in one distroless image. `make app-up` runs 3 worker
 replicas (`restart: always`, so a drained or fenced worker comes back),
 the live generator and the dashboard (Docker socket mounted), all on run
 "dev". The e2e scenarios do not need the images.
+
+## D-044 Delta checkpoints name removed parked clicks by offset (phase 5)
+
+HANDOFF.md 4.8's `Delta.parked_removed_click_ids` cannot say which click
+was removed: click ids are not unique. The generator's `dup-send` delivers
+one click record twice, so two parked clicks can share an id, and nothing
+stops one id from being parked under two impressions. A click's offset is
+unique within its partition, so removals are listed by offset in a new
+field, `parked_removed_offsets = 20`. Field 12 stays in the proto, unused
+(removing it would break `buf breaking`).
+
+**Alternatives.** Remove every parked click with the id: wrong when one
+copy is joined and the other is not. Add the impression id to each removal:
+still ambiguous for two copies under one impression.
+
+**Exactly-once.** Restore rebuilds exactly the parked set the live shard
+had, which a test checks at every checkpoint of every dataset, and output
+is a pure function of that state.
+
+## D-045 Delta contents and restore (phase 5)
+
+- **What the shard records.** Between checkpoints the shard logs keys only:
+  impressions stored, stored impressions billed, clicks parked, and parked
+  clicks joined (with their event time). A delta reads each entry's current
+  value when it is taken. Evictions and expiries need no record. Every
+  stored entry has its bin at or above its ring's frontier, and every entry
+  ever removed by the ring had its bin below the frontier, so the frontiers
+  in the delta imply them.
+- **What a delta lists.** Inserted impressions that are still live, with
+  their current billed flag. Impressions billed since that the previous
+  checkpoint already had. Clicks parked since and still parked. Clicks the
+  previous checkpoint had parked, joined since, whose bin the click
+  frontier has not passed (the frontier removes the rest). All are sorted,
+  so equal histories give equal bytes.
+- **Restore is strict.** Each delta must continue the state: same
+  partition, a later batch_seq, and offsets, max times and frontiers that
+  never move back. An inserted id must be absent, a billed id present and
+  unbilled, an added offset new, and a removed offset present. Anything
+  else is an error, never a guess. Bins are rebuilt once, after the last
+  delta.
+- **Chains and generations.** `PartitionCore` takes a full snapshot as its
+  first checkpoint and every `full_snapshot_every_checkpoints`-th after
+  that. A core is built per claim, so every generation's chain starts with
+  its own snapshot (HANDOFF.md 5.4). The checkpoint store keeps each
+  partition's chain (generation, snapshot key, delta keys) and refuses a
+  delta whose chain another generation started. The writer exits on that
+  error, so a chain is never left with a gap. Each manifest lists the
+  snapshot and every delta so far, and restore loads them in order.
+- **Drain.** A drain cut that already carries a checkpoint gets no second
+  one (unchanged). Taking two at one boundary would give a delta that
+  repeats a batch_seq, and restore rejects that.
+
+**Exactly-once.** A delta chain restores to exactly the state a full
+snapshot at the same boundary would. The 200-trial crash test (2,000 run
+locally) restores from chains, and a new test compares restore(snapshot +
+deltas) with the live state at every attached checkpoint of all 20
+datasets. Mutating the encoder (dropping billed changes) fails both.
+
+## D-046 No further compaction of the join state (phase 5)
+
+`StoredImpression` is 40 bytes (HANDOFF.md target: ≤ 48), and the map key
+is `Id128`. Measured in the benchmarks (`Shard::StateBytes()`, exact),
+the state costs 120 bytes per stored impression at 10M (150 at 1M). That
+is the hash slot (56 bytes plus a control byte) at absl's load factor of
+44–87.5%, about 20 bytes of bin entries, and the change log. Reaching 32
+bytes would mean narrowing a field, but campaign_id, ad_id and cpc_micros
+are int64 on the wire. Packing `billed` into one of them would change
+output for out-of-range values. Keeping billed ids in a separate set would
+add a lookup on every eviction. Neither is worth it: the core runs at
+4–11M records/s per thread, about 100× the 50K events/s target (RESULTS.md).
+
+## D-047 Finer latency buckets (phase 5)
+
+The ms histograms (`e2e_latency_ms`, `batch_write_ms`, `recovery_ms`) had
+buckets at 1, 2, 5 and 10 s, too coarse to place a p99 against a 10 s SLO.
+They now have 250–1000 ms steps from 250 ms to 10 s. The sweep interpolates
+a quantile within its bucket. Metrics only; nothing on the output path.

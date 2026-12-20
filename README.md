@@ -67,6 +67,16 @@ kill, freeze, unfreeze, start, drain or arm a failpoint on a worker.
 day's Redis spend from S3 after a Redis outage. `make e2e` runs every
 §10.3 scenario plus `drain`.
 
+### Performance
+
+```sh
+make bench        # core benchmarks (release build)
+make perf-sweep   # live load test at ~50K events/s over N, T and K, ~2 h
+```
+
+Results, and how the defaults were chosen, are in
+[docs/RESULTS.md](docs/RESULTS.md).
+
 ## Layout
 
 ```

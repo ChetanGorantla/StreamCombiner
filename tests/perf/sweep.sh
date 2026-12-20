@@ -13,15 +13,23 @@
 #   tests/perf/sweep.sh                     # the full 27-point grid
 #   NS=5000 TS=2000 KS=15 tests/perf/sweep.sh   # one point
 #
-# Needs `make up`, a built worker (build/ci) and Go tools.
+# Needs `make up`, a built worker (build/ci) and Go tools. On macOS the run
+# holds an idle-sleep assertion (caffeinate -i) for its lifetime: a sleeping
+# host pauses the Colima VM and stalls Kafka mid-measurement. It stops if
+# the battery is discharging below MIN_BATTERY percent. Points already in
+# OUT are skipped, so a stopped sweep resumes.
 set -euo pipefail
+if command -v caffeinate >/dev/null && [[ -z "${SC_CAFFEINATED:-}" ]]; then
+  SC_CAFFEINATED=1 exec caffeinate -i "$0" "$@"
+fi
 source "$(dirname "$0")/../e2e/lib.sh"
 
 RATE="${RATE:-48000}"
 WORKERS="${WORKERS:-3}"
 export CLICK_WINDOW_MS="${CLICK_WINDOW_MS:-120000}"
-WARM_S="${WARM_S:-150}"
-MEASURE_S="${MEASURE_S:-60}"
+WARM_S="${WARM_S:-100}"
+MEASURE_S="${MEASURE_S:-45}"
+MIN_BATTERY="${MIN_BATTERY:-25}"
 RECOVER_S="${RECOVER_S:-180}"
 NS="${NS:-1000 5000 20000}"
 TS="${TS:-500 2000 5000}"
@@ -97,8 +105,22 @@ fresh_infra() {
   "${COMPOSE[@]}" up -d --wait localstack >/dev/null
 }
 
+# Fails when running on a battery below MIN_BATTERY percent.
+battery_ok() {
+  command -v pmset >/dev/null || return 0
+  pmset -g batt | grep -q "discharging" || return 0
+  local pct
+  pct=$(pmset -g batt | grep -oE '[0-9]+%' | head -1 | tr -d %)
+  ((pct >= MIN_BATTERY))
+}
+
 run_config() {
   local n="$1" t="$2" k="$3"
+  if [[ -s "$OUT" ]] && grep -q "^$n,$t,$k," "$OUT"; then
+    log "n$n-t$t-k$k: already in $OUT"
+    return
+  fi
+  battery_ok || die "battery below ${MIN_BATTERY}% and discharging; stopping (rerun to resume)"
   local name="n$n-t$t-k$k" run="perf-n$n-t$t-k$k-$(date +%s)"
   local dir="$WORK/$name" slots=() i
   mkdir -p "$dir"
@@ -154,8 +176,13 @@ run_config() {
   rec_metric=$(dash "[(.workers // [])[] | select(.worker_id != \"w$victim\") | .counters.last_recovery_ms // 0] | max")
   log "$name: recovered in ${rec_ms} ms after kill -9 (worker recovery_ms ${rec_metric})"
 
-  [[ -s "$OUT" ]] || echo "n,t_ms,k,rate,events_per_s,events_per_cpu_s,p50_ms,p99_ms,max_lag_ms,stored,recovery_ms,worker_recovery_ms" >"$OUT"
-  echo "$n,$t,$k,$RATE,$eps,$per_core,$p50,$p99,$lag,$stored,$rec_ms,$rec_metric" >>"$OUT"
+  # A window that fell short of the offered rate (a stalled host or broker)
+  # is not a valid measurement of this configuration.
+  local ok=yes
+  ((eps * 100 >= RATE * 95)) || ok=no
+  [[ $rec_ms != timeout ]] || ok=no
+  [[ -s "$OUT" ]] || echo "n,t_ms,k,rate,events_per_s,events_per_cpu_s,p50_ms,p99_ms,max_lag_ms,stored,recovery_ms,worker_recovery_ms,ok" >"$OUT"
+  echo "$n,$t,$k,$RATE,$eps,$per_core,$p50,$p99,$lag,$stored,$rec_ms,$rec_metric,$ok" >>"$OUT"
   live_cleanup
   SUP_PIDS=()
   BG_PIDS=()
