@@ -987,3 +987,24 @@ Nothing here touches output or checkpoints, so exactly-once is unaffected.
   - Narrow the window by listing only new keys per partition (`StartAfter`). This helps but does not remove the race at higher partition counts.
   - Correct spend by an additive delta: read spend and marks atomically, compute S3 spend up to those marks, and `HINCRBY` the difference. Workers' increments are additive and idempotent per batch, so the correction commutes with them. This replaces HANDOFF.md 9's RENAME, so it needs the owner's approval. A rebuild after Redis *loss* would still use RENAME.
 - **Exactly-once.** Unaffected. The failing case writes nothing, and the paused-traffic repair is the existing tool.
+
+## D-052 Parallel restore on assignment
+
+- **Decision.** On assignment, `KafkaSource::Assign` restores up to 4 partitions at a time on short-lived threads (claim, then load the checkpoint chain, then `FromSnapshot`). Then, on the poll thread as before and in partition order, it registers them with the writer and router and assigns their offsets. A partition that fails fails alone, as before. The callback logs the total restore time.
+- **Why.**
+  - On AWS, recovery reached 31.5 s at 15.9M stored impressions (RESULTS.md, "On AWS"). About 10.5 s of it was one survivor restoring 8 partitions one after another, ~1.3 s each.
+  - The three steps are independent across partitions, and two of them (the DynamoDB claim, the S3 fetches) are mostly waiting.
+- **Why 4.** Each in-flight restore holds its decoded checkpoint until its restore finishes, so the bound limits extra memory. The phase 6 OOM was a restore spike on a 4 GB host. Four keeps two vCPUs busy while fetches wait. A constant, not a setting: nothing yet needs another value.
+- **Alternatives.**
+  - Restoring lazily after assign (fetch while records queue). The consumer would have to pause, and the router would need partitions without state.
+  - Cooperative rebalancing, ruled out by invariant 10.
+- **Exactly-once.** Unchanged.
+  - Each partition still claims (bumps its generation) before it loads the checkpoint for that claim. Its state is still restored before any of its records can be fetched, because `assign()` runs only after every restore has finished.
+  - Claims of different partitions were already independent rows; running them concurrently changes nothing about fencing.
+  - The router, writer and consumer are touched only on the poll thread.
+  - `PartitionTable`, `CheckpointStore::Load` and the object store were already shared with the writer threads and are thread-safe.
+- **Measured locally** (sweep point N = 5000, T = 2 s, K = 15; ~375K impressions per partition; two survivors restoring 8 partitions each after `kill -9`):
+  - 1.03 s, against ~1.3 s sequential in the phase 5 sweep.
+  - Per-partition timings, now in the `assigned` log line, show why the gain is small here: a checkpoint load slowed from ~100 ms to 330–430 ms with 8 in flight, because one LocalStack process serves every S3 read. The restore CPU was ~55 ms.
+  - Real S3 serves reads in parallel. The AWS effect is not yet measured.
+- **Test change.** The drain scenario's default dataset doubled to 8M impressions. With faster restores, run D finished 4M in ~18 s, room for only 2 drains at one per 5 s (it requires 3). With 8M it completed 7, with every check unchanged.

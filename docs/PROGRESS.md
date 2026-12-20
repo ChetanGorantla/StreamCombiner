@@ -469,3 +469,12 @@ recovery 13.9 s after `kill -9` (< 30 s). 26 of 27 sweep points meet both.
 - **The reconcile Lambda's run time grows with the run** (~1.2 ms per output file). It reaches its 300 s timeout after ~8–9 h at 16 partitions. The output needs compaction for Athena, or the check needs to run incrementally.
 - **`rebuild-spend` needs quiet traffic** (D-051). The live alternatives need an owner decision.
 - **Partitions:** 16, not 256 (owner's choice of a minimal deployment, D-049).
+
+### After phase 6: parallel restore (2026-12-20)
+- **Built.** On assignment, partitions are claimed, loaded and restored up to 4 at a time, then registered and assigned on the poll thread (D-052). Each partition's `assigned` log line now carries its claim, load and restore times.
+- **Tests.**
+  - `ctest`: 95/95 pass.
+  - replay_diff (51 and 64 crashes): byte-identical. zombie and drain pass.
+  - drain's default dataset doubled (8M) so the faster run still leaves room for 3 drains.
+- **Measured locally.** The restore after a kill took 1.03 s for 8 partitions, against ~1.3 s sequential; LocalStack serializes S3 reads.
+- **Known gap.** The effect on AWS recovery (31.5 s at 15.9M stored impressions) is not measured; the stack was destroyed first.

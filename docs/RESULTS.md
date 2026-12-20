@@ -220,6 +220,6 @@ Redis. The defaults (N = 5000, T = 2 s, K = 15) are unchanged.
 
 ### Levers (not implemented)
 
-- **Restore partitions in parallel on assign.** This removes the ~10 s that took recovery past 30 s.
+- **Restore partitions in parallel on assign.** Implemented after phase 6 (D-052): up to 4 at a time. It targets the ~10 s of sequential restores that took recovery past 30 s. Locally the gain is small, because LocalStack serves S3 reads one at a time; on AWS it has not been measured.
 - **Compact the output for Athena, or reconcile incrementally.** The Lambda's cost currently grows without bound.
 - **Make `rebuild-spend` live.** List only new keys per partition, or correct spend by an additive delta computed from an atomic snapshot. Either needs a DECISIONS entry, since HANDOFF.md 9 specifies RENAME.
