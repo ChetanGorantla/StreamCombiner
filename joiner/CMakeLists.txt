@@ -130,3 +130,4 @@ if(SC_WITH_IO)
 endif()
 
 add_subdirectory(tests)
+add_subdirectory(bench)
