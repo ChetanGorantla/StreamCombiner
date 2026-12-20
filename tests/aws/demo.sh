@@ -16,42 +16,7 @@ cd "$(dirname "$0")/../.."
 export AWS_PROFILE="${AWS_PROFILE:-streamcombiner}"
 ALARM_WAIT_S="${ALARM_WAIT_S:-900}"
 
-log() { echo "$(date +%T) $*"; }
-die() { log "FAIL: $*"; exit 1; }
-
-tf() { terraform -chdir=deploy/terraform output -raw "$1"; }
-export AWS_REGION="$(tf region)"
-RUN_ID="$(tf run_id)"
-BUCKET="$(tf data_bucket)"
-PARTS="$(tf partitions)"
-APP="$(tf app_instance_id)"
-INFRA="$(tf infra_instance_id)"
-INFRA_IP="$(tf infra_ip)"
-LAMBDA="$(tf lambda)"
-PREFIX="${PREFIX:-streamcombiner}"
-WORK="$(mktemp -d)"
-
-# ssm INSTANCE SCRIPT: runs SCRIPT as root on INSTANCE, prints its stdout,
-# fails if it fails.
-ssm() {
-  local id status
-  id=$(aws ssm send-command --instance-ids "$1" --document-name AWS-RunShellScript \
-    --parameters "$(jq -n --arg c "$2" '{commands: [$c], executionTimeout: ["1200"]}')" \
-    --query Command.CommandId --output text)
-  while :; do
-    sleep 3
-    status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$1" \
-      --query Status --output text 2>/dev/null || echo Pending)
-    case "$status" in Pending | InProgress | Delayed) ;; *) break ;; esac
-  done
-  aws ssm get-command-invocation --command-id "$id" --instance-id "$1" \
-    --query StandardOutputContent --output text
-  if [[ $status != Success ]]; then
-    aws ssm get-command-invocation --command-id "$id" --instance-id "$1" \
-      --query StandardErrorContent --output text >&2
-    return 1
-  fi
-}
+source tests/aws/ssm.sh
 
 go_tool() { # go_tool TOOL ARGS...: one of the Go tools, on the app instance
   ssm "$APP" "docker run --rm --network host streamcombiner-go $*"
@@ -83,13 +48,7 @@ wait_alarm() { # wait_alarm SUFFIX STATE: re-runs the Lambda until the alarm is 
 }
 
 log "1. waiting for the stack (run $RUN_ID, $PARTS partitions)"
-until [[ $(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$APP,$INFRA" \
-  --query 'length(InstanceInformationList[?PingStatus==`Online`])' --output text) == 2 ]]; do
-  sleep 10
-done
-until [[ $(ssm "$APP" "docker ps --filter label=streamcombiner.role=worker -q | wc -l") -ge 3 ]]; do sleep 10; done
-until aws s3 ls "s3://$BUCKET/$RUN_ID/output/v2/" --recursive | head -1 | grep -q jsonl; do sleep 10; done
-sleep 120 # some output for every partition
+wait_for_stack
 log "workers up and writing"
 
 log "2. S3 listing vs Athena, on output held still"
@@ -123,8 +82,14 @@ r=$(invoke)
 log "after the injection: $r"
 [[ $(jq .SpendDriftMicros <<<"$r") == 12345 ]] || die "drift not detected"
 wait_alarm spend-drift ALARM
+# rebuild-spend's transaction watches every applied mark, and against real S3
+# an attempt outlasts the gap between batches under live traffic (D-051):
+# pause the traffic so the workers go quiet, rebuild, resume.
+ssm "$APP" "docker stop generator" >/dev/null
+sleep 20
 go_tool rebuild-spend --bucket "$BUCKET" --region "$AWS_REGION" --redis "$INFRA_IP:6379" \
   --run-id "$RUN_ID" --day "$DAY" --partitions "$PARTS"
+ssm "$APP" "docker start generator" >/dev/null
 r=$(invoke)
 log "after rebuild-spend: $r"
 [[ $(jq .SpendDriftMicros <<<"$r") == 0 ]] || die "drift not repaired"
@@ -133,7 +98,8 @@ wait_alarm spend-drift OK
 log "6. forge a duplicate output object"
 src=""
 for key in $(aws s3 ls "s3://$BUCKET/$RUN_ID/output/v2/p000/" | awk '{print $4}' | tail -40); do
-  if aws s3 cp "s3://$BUCKET/$RUN_ID/output/v2/p000/$key" - | grep -q '"status":"BILLABLE"'; then
+  aws s3 cp "s3://$BUCKET/$RUN_ID/output/v2/p000/$key" "$WORK/candidate" >/dev/null
+  if grep -q '"status":"BILLABLE"' "$WORK/candidate"; then
     src=$key
     break
   fi

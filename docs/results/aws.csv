@@ -1,0 +1,5 @@
+app_instance,rate,events_per_s,events_per_cpu_s,worker_cores,p50_ms,p99_ms,write_p50_ms,write_p99_ms,max_lag_ms,stored,recovery_ms,worker_recovery_ms,ok
+t4g.medium,2000,2200,13608,0.16,1116,2596,39,392,5112,4934955,14583,349,yes
+t4g.medium,10000,10365,44531,0.23,1149,3127,39,554,5138,7085553,14142,319,yes
+t4g.medium,20000,20577,96977,0.21,1107,2440,39,227,5105,10943812,21665,8057,yes
+t4g.large,20000,20601,93557,0.22,1109,2434,39,232,5056,15879546,31511,12627,yes
