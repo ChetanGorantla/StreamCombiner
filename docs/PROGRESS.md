@@ -485,4 +485,8 @@ recovery 13.9 s after `kill -9` (< 30 s). 26 of 27 sweep points meet both.
 - **Fix.** A `malloc_trim(0)` after each assignment's restores (0–36 ms).
 - **Measured locally** with the new `tests/perf/rebalance-memory.sh`, in resident bytes per stored impression after 4 kill/restart cycles: 302 with the fix, against 439 sequential and 489 parallel.
 - **Tests.** `ctest`: 95/95.
-- **Known gap.** The fix is not yet measured on AWS.
+- **Measured on AWS** (third deploy):
+  - No OOM up to 18.9M stored impressions; ~320 B per stored impression.
+  - Recovery 18.9 s at 14.6M, against 31.5 s at 15.9M with sequential restores; 27.5 s at 18.9M.
+  - The restores are now CPU-bound on the 2-vCPU app instance.
+  - The stack was destroyed afterwards.

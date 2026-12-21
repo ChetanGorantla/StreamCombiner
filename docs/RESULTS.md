@@ -230,10 +230,27 @@ The same stack was redeployed with D-052 and measured in the same sequence (docs
 | t4g.large | 20,000 | 20,573 | 1,093 | 2,434 | 10.5M | **17.0** |
 
 - **Faster.** Recovery at 10.5M was 17.0 s, against 21.7 s at 10.9M with sequential restores.
-- **OOM.** The next rebalance OOM-killed workers in a loop, on the 8 GB instance: 7.2 GB for 10.5M stored impressions. So the 16M point that missed the SLO was not reached. Cause and fix: D-053 (glibc kept freed memory after each rebalance; a `malloc_trim` after the restores fixes it). The fix is measured locally, not yet on AWS.
+- **OOM.** The next rebalance OOM-killed workers in a loop, on the 8 GB instance: 7.2 GB for 10.5M stored impressions. So the 16M point that missed the SLO was not reached. Cause and fix: D-053 (glibc kept freed memory after each rebalance; a `malloc_trim` after the restores fixes it). 
+
+### With parallel restore and the memory fix (third deploy)
+
+Same stack and sequence, with D-052 and D-053, two more 20K/s points (docs/results/aws-memory-fix.csv):
+
+| App instance | Offered imp/s | events/s | p50 (ms) | p99 (ms) | Stored | Recovery (s) |
+|---|---|---|---|---|---|---|
+| t4g.large | 2,000 | 2,202 | 1,100 | 2,422 | 0.7M | 10.9 |
+| t4g.large | 10,000 | 10,368 | 1,099 | 2,436 | 2.6M | 14.3 |
+| t4g.large | 20,000 | 20,574 | 1,109 | 2,444 | 6.4M | 17.2 |
+| t4g.large | 20,000 | 20,579 | 1,111 | 2,432 | 10.4M | 17.7 |
+| t4g.large | 20,000 | 20,566 | 1,097 | 2,422 | 14.6M | **18.9** |
+| t4g.large | 20,000 | 20,571 | 1,103 | 2,441 | 18.9M | **27.5** |
+
+- **Recovery SLO.** Met at every point: 18.9 s at 14.6M stored impressions, where sequential restores took 31.5 s at 15.9M, and 27.5 s at 18.9M.
+- **No OOM.** Exactly-once held through six `kill -9`s and their rebalances. At 18.9M stored the workers held 5.8 GB, ~320 B per stored impression, as measured locally.
+- **What bounds recovery now.** At 18.9M, each survivor took 9.5–10 s to restore its 8 partitions (~1.2M impressions each). With 4 at a time, each partition took 2.3–3.1 s to load and 1.2–2.0 s to restore, so about 4.5 s of CPU per partition: 8 restore threads share the app instance's 2 vCPUs. Past ~20M stored impressions on this instance, recovery would exceed 30 s. Going further needs more cores or more workers per stored impression, not more threads.
 
 ### Levers (not implemented)
 
-- **Restore partitions in parallel on assign.** Implemented after phase 6 (D-052, D-053): up to 4 at a time. On AWS, recovery at 10.5M fell from ~21.7 s to 17.0 s. The 16M point is not yet measured with the D-053 fix.
+- **Restore partitions in parallel on assign.** Implemented after phase 6 (D-052, D-053): up to 4 at a time. On AWS, recovery at ~15M fell from 31.5 s to 18.9 s, and the SLO now holds to 18.9M stored impressions (27.5 s). Beyond that, restores are CPU-bound on 2 vCPUs.
 - **Compact the output for Athena, or reconcile incrementally.** The Lambda's cost currently grows without bound.
 - **Make `rebuild-spend` live.** List only new keys per partition, or correct spend by an additive delta computed from an atomic snapshot. Either needs a DECISIONS entry, since HANDOFF.md 9 specifies RENAME.
