@@ -478,3 +478,11 @@ recovery 13.9 s after `kill -9` (< 30 s). 26 of 27 sweep points meet both.
   - drain's default dataset doubled (8M) so the faster run still leaves room for 3 drains.
 - **Measured locally.** The restore after a kill took 1.03 s for 8 partitions, against ~1.3 s sequential; LocalStack serializes S3 reads.
 - **Known gap.** The effect on AWS recovery (31.5 s at 15.9M stored impressions) is not measured; the stack was destroyed first.
+
+### After phase 6: memory after rebalances (2026-12-20)
+- **Found on AWS.** The parallel-restore build cut recovery at 10.5M stored impressions to 17.0 s (from ~21.7 s). Then a rebalance OOM-killed workers on the 8 GB instance. The sequential build had already done this on 4 GB.
+- **Cause.** glibc keeps the memory a rebalance frees, and parallel restore spreads it over more arenas (D-053).
+- **Fix.** A `malloc_trim(0)` after each assignment's restores (0–36 ms).
+- **Measured locally** with the new `tests/perf/rebalance-memory.sh`, in resident bytes per stored impression after 4 kill/restart cycles: 302 with the fix, against 439 sequential and 489 parallel.
+- **Tests.** `ctest`: 95/95.
+- **Known gap.** The fix is not yet measured on AWS.

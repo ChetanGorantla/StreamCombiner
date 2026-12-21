@@ -1008,3 +1008,28 @@ Nothing here touches output or checkpoints, so exactly-once is unaffected.
   - Per-partition timings, now in the `assigned` log line, show why the gain is small here: a checkpoint load slowed from ~100 ms to 330–430 ms with 8 in flight, because one LocalStack process serves every S3 read. The restore CPU was ~55 ms.
   - Real S3 serves reads in parallel. The AWS effect is not yet measured.
 - **Test change.** The drain scenario's default dataset doubled to 8M impressions. With faster restores, run D finished 4M in ~18 s, room for only 2 drains at one per 5 s (it requires 3). With 8M it completed 7, with every check unchanged.
+
+## D-053 Return freed memory to the OS after each rebalance
+
+- **Decision.** After an assignment's restores and before `assign()`, `KafkaSource::Assign` calls glibc's `malloc_trim(0)` and logs how long it took. It compiles only where glibc is the allocator (the Linux images); elsewhere it is absent.
+- **Why.**
+  - On AWS, the parallel-restore build (D-052) OOM-killed workers on the 8 GB t4g.large at 10.5M stored impressions. The workers held 7.2 GB, ~690 B per stored impression, against 120–150 B of state (D-046).
+  - The sequential build had done the same on the 4 GB t4g.medium at 10.9M (RESULTS.md, "Found on AWS"), so the cause predates D-052. D-052 made it worse.
+  - glibc returns a freed chunk to the arena it came from, and keeps free pages inside an arena rather than giving them back. A rebalance frees a worker's whole state and the decoded checkpoints, then rebuilds. D-052's threads allocate in their own arenas. Resident memory therefore ratchets up with each rebalance.
+- **Measured locally** (`tests/perf/rebalance-memory.sh`, docs/results/rebalance-memory.csv):
+  - Setup: the Linux worker image, 3 workers at 10K impressions/s, 4 kill/restart cycles, ending at 5.4M stored impressions.
+  - Resident bytes per stored impression after the fourth cycle:
+    - sequential restore: 439;
+    - parallel: 489;
+    - parallel with `MALLOC_ARENA_MAX=2`: 362;
+    - parallel with the trim: 302;
+    - both: 351.
+  - Before any rebalance, every build was at 190–200.
+  - Over the four cycles, the trim build stayed at 278–351; sequential moved between 347 and 451, parallel between 383 and 521.
+  - Each trim took 0–36 ms. Each variant is a single run, and samples within a run vary by about ±50.
+- **Alternatives.**
+  - `MALLOC_ARENA_MAX=2`: smaller gain. It is a setting every deployment must carry, and it added nothing on top of the trim.
+  - Restoring sequentially: slower recovery and still more memory than the trim.
+  - jemalloc or mimalloc: a new dependency (HANDOFF.md 1) for what one call fixes.
+- **Exactly-once.** Unaffected. `malloc_trim` only releases pages that hold no live allocation. It runs on the poll thread before `assign()`, when no records of the new assignment can have been fetched.
+- **Still true.** After rebalances a worker holds ~300 B per stored impression, not ~200. Memory still bounds a deployment: a full 1 h window at 20K/s (72M impressions) would need ~22 GB across the workers.
