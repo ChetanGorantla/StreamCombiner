@@ -7,6 +7,10 @@
 #include <string_view>
 #include <thread>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -214,6 +218,14 @@ void KafkaSource::Assign(RdKafka::KafkaConsumer* c,
   }
   spdlog::info("restored {} partitions in {} ms", ps.size(),
                absl::ToInt64Milliseconds(absl::Now() - start));
+#ifdef __GLIBC__
+  // The revoked state and the decoded checkpoints are freed by now, but
+  // glibc keeps freed pages in its arenas; hand them back (D-053).
+  const absl::Time trim = absl::Now();
+  malloc_trim(0);
+  spdlog::info("malloc_trim in {} ms",
+               absl::ToInt64Milliseconds(absl::Now() - trim));
+#endif
   const RdKafka::ErrorCode e = c->assign(assign);
   RdKafka::TopicPartition::destroy(assign);
   if (e != RdKafka::ERR_NO_ERROR) {
