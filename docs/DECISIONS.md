@@ -1032,4 +1032,8 @@ Nothing here touches output or checkpoints, so exactly-once is unaffected.
   - Restoring sequentially: slower recovery and still more memory than the trim.
   - jemalloc or mimalloc: a new dependency (HANDOFF.md 1) for what one call fixes.
 - **Exactly-once.** Unaffected. `malloc_trim` only releases pages that hold no live allocation. It runs on the poll thread before `assign()`, when no records of the new assignment can have been fetched.
+- **Measured on AWS** (third deploy, RESULTS.md):
+  - No OOM through six `kill -9`s up to 18.9M stored impressions on the 8 GB t4g.large.
+  - At 18.9M the workers held 5.8 GB, ~320 B per stored impression. Before the fix, 10.5M had taken 7.2 GB.
+  - Each trim took ~20 ms.
 - **Still true.** After rebalances a worker holds ~300 B per stored impression, not ~200. Memory still bounds a deployment: a full 1 h window at 20K/s (72M impressions) would need ~22 GB across the workers.
