@@ -218,8 +218,22 @@ Redis. The defaults (N = 5000, T = 2 s, K = 15) are unchanged.
 - **`rebuild-spend` does not finish under live load against S3** (D-051). Each attempt re-reads the output (~2 s at 20K files), and its transaction aborts if any partition applies a batch meanwhile. With 16 partitions cutting every 2 s, all 20 attempts lost. With the generator paused it rebuilt from 22,969 files and cleared the drift.
 - **The reconcile Lambda's time grows with the run.** Athena reads every small JSON file each time: ~1.2 ms per file, 28 s at 23K files. The 300 s timeout would arrive after ~8–9 h of a run at 16 partitions.
 
+### With parallel restore (second deploy)
+
+The same stack was redeployed with D-052 and measured in the same sequence (docs/results/aws-parallel-restore.csv):
+
+| App instance | Offered imp/s | events/s | p50 (ms) | p99 (ms) | Stored | Recovery (s) |
+|---|---|---|---|---|---|---|
+| t4g.large | 2,000 | 2,201 | 1,065 | 2,412 | 0.8M | 12.5 |
+| t4g.large | 10,000 | 10,367 | 1,091 | 2,432 | 2.6M | 15.7 |
+| t4g.large | 20,000 | 20,574 | 1,091 | 2,433 | 6.4M | 14.9 |
+| t4g.large | 20,000 | 20,573 | 1,093 | 2,434 | 10.5M | **17.0** |
+
+- **Faster.** Recovery at 10.5M was 17.0 s, against 21.7 s at 10.9M with sequential restores.
+- **OOM.** The next rebalance OOM-killed workers in a loop, on the 8 GB instance: 7.2 GB for 10.5M stored impressions. So the 16M point that missed the SLO was not reached. Cause and fix: D-053 (glibc kept freed memory after each rebalance; a `malloc_trim` after the restores fixes it). The fix is measured locally, not yet on AWS.
+
 ### Levers (not implemented)
 
-- **Restore partitions in parallel on assign.** Implemented after phase 6 (D-052): up to 4 at a time. It targets the ~10 s of sequential restores that took recovery past 30 s. Locally the gain is small, because LocalStack serves S3 reads one at a time; on AWS it has not been measured.
+- **Restore partitions in parallel on assign.** Implemented after phase 6 (D-052, D-053): up to 4 at a time. On AWS, recovery at 10.5M fell from ~21.7 s to 17.0 s. The 16M point is not yet measured with the D-053 fix.
 - **Compact the output for Athena, or reconcile incrementally.** The Lambda's cost currently grows without bound.
 - **Make `rebuild-spend` live.** List only new keys per partition, or correct spend by an additive delta computed from an atomic snapshot. Either needs a DECISIONS entry, since HANDOFF.md 9 specifies RENAME.
